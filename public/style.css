@@ -1951,3 +1951,183 @@ button.acct-info {
     display: none;
   }
 }
+
+.badge-off.badge-full {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+/* ---------- tools in the storage panel, trash */
+
+.side-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-top: -6px;
+}
+
+.btn.danger-outline {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+}
+
+/* ---------- share links */
+
+.link-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.link-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  min-height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  font-size: 14px;
+}
+
+.seg-choice {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.seg-choice button {
+  flex: 1;
+  min-height: 36px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.seg-choice button.on {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+
+/* ---------- choosing an account in a dialog */
+
+.pick-list {
+  display: grid;
+  gap: 4px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.pick-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  text-align: left;
+}
+
+.pick-row:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pick-row:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---------- duplicates */
+
+.list .dupe {
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.dupe header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dupe ul {
+  display: grid;
+}
+
+.dupe-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 14px;
+}
+
+.dupe-row + .dupe-row {
+  border-top: 1px solid var(--border);
+}
+
+.dupe-row .thumb,
+.dupe-row .glyph {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+
+.dupe-info {
+  min-width: 0;
+}
+
+.dupe-info .muted {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dupe-name {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  text-align: left;
+}
+
+.dupe-name:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 720px) {
+  .dupe header {
+    flex-wrap: wrap;
+  }
+
+  .btn.keep-oldest {
+    width: 100%;
+  }
+}
+
+.badge-off.badge-hidden {
+  background: var(--surface-2);
+  color: var(--muted);
+}

@@ -50,6 +50,11 @@ const $ = (sel) => document.querySelector(sel);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+// Replaces an element's content, skipping empty slots (false / null / undefined) so they never show as text.
+function fill(el, ...kids) {
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
+}
+
 function h(tag, props, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
@@ -64,6 +69,7 @@ function h(tag, props, ...children) {
 }
 
 const ICONS = {
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   blank: '',
   check: '<path d="M20 6L9 17l-5-5"/>',
@@ -153,11 +159,16 @@ async function api(path, body) {
     showLogin(data.locked ? LOCKED_MESSAGE : undefined);
     throw new Error(data.locked ? 'DrivePool is locked' : 'Please sign in again');
   }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
   return data;
 }
 
 // ---------------------------------------------------------------- accounts
+
+// How full an account is (0..1), or null when it has no limit or could not be read.
+const fullness = (a) => (a && !a.error && a.limit ? a.usage / a.limit : null);
+const WARN_AT = 0.9;
+const PAUSE_AT = 0.95;
 
 const acctIndex = (id) => (state.accounts || []).findIndex((a) => a.id === id);
 const acctColor = (id) => PALETTE[Math.max(0, acctIndex(id)) % PALETTE.length];
@@ -174,7 +185,7 @@ async function loadAccounts() {
     state.accounts = (await api('/api/accounts')).accounts;
     if (state.only && !state.accounts.some((a) => a.id === state.only)) state.only = null;
     // A chosen upload account that was removed or had uploads turned off goes back to automatic.
-    if (state.uploadTo && !state.accounts.some((a) => a.id === state.uploadTo && !a.noUpload)) setUploadTo(null, true);
+    if (state.uploadTo && !state.accounts.some((a) => a.id === state.uploadTo && !a.noUpload && !a.hidden)) setUploadTo(null, true);
   } catch (e) {
     if (!state.accounts) state.accounts = [];
     toast(e.message, 'error');
@@ -203,11 +214,11 @@ function renderSidebar() {
   const t = totals();
 
   const toggle = $('#storage-toggle');
-  toggle.replaceChildren(icon('storage'), h('span', null, accts?.length ? `${fmtBytes(t.free)} free` : 'Storage'));
+  fill(toggle, icon('storage'), h('span', null, accts?.length ? `${fmtBytes(t.free)} free` : 'Storage'));
 
   const head = h('div', { class: 'side-head' }, h('h2', null, 'Storage'), iconBtn('x', 'Close storage panel', closeSidebar));
   if (!accts) {
-    box.replaceChildren(head, h('p', { class: 'muted' }, 'Loading accounts…'));
+    fill(box, head, h('p', { class: 'muted' }, 'Loading accounts…'));
     return;
   }
 
@@ -240,7 +251,12 @@ function renderSidebar() {
               'div',
               { class: 'muted small' },
               a.limit == null ? `${fmtBytes(a.usage)} used, no limit` : `${fmtBytes(a.free)} free of ${fmtBytes(a.limit)}`,
+              a.hidden && h('span', { class: 'badge-off badge-hidden', title: 'Not shown in All files; click the account to see its files' }, 'Hidden'),
               a.noUpload && h('span', { class: 'badge-off', title: 'New uploads never go to this account' }, 'Uploads off'),
+              !a.noUpload && fullness(a) >= PAUSE_AT &&
+                h('span', { class: 'badge-off badge-full', title: 'Uploads are paused so its Gmail can still receive email' }, 'Full · uploads paused'),
+              !a.noUpload && fullness(a) >= WARN_AT && fullness(a) < PAUSE_AT &&
+                h('span', { class: 'badge-off', title: 'Uploads pause at 95% so its Gmail keeps working' }, `${Math.floor(fullness(a) * 100)}% full`),
             ),
         !a.error && a.limit != null && meter(a.usage / a.limit, acctColor(a.id)),
       ),
@@ -248,7 +264,7 @@ function renderSidebar() {
     ),
   );
 
-  box.replaceChildren(
+  fill(box, 
     head,
     accts.length
       ? h(
@@ -256,17 +272,33 @@ function renderSidebar() {
           { class: 'total' },
           h('div', { class: 'total-free' }, fmtBytes(t.free), h('span', null, ' free')),
           h('div', { class: 'muted small' }, `${fmtBytes(t.usage)} used of ${fmtBytes(t.limit)} across ${plural(accts.length, 'account')}`),
-          t.counted.some((a) => a.noUpload) &&
-            h('div', { class: 'small upload-free' }, `${fmtBytes(t.counted.filter((a) => !a.noUpload).reduce((sum, a) => sum + a.free, 0))} of it can take new uploads`),
+          t.counted.some((a) => a.noUpload || fullness(a) >= WARN_AT) &&
+            h('div', { class: 'small upload-free' }, `${fmtBytes(t.counted.filter((a) => !a.noUpload).reduce((sum, a) => sum + (a.room ?? a.free), 0))} of it can take new uploads`),
           seg,
         )
       : h('p', { class: 'muted' }, 'No Google accounts connected yet.'),
     h('ul', { class: 'accts' }, rows),
     btn('Add Google account', connectAccount, 'wide', 'plus'),
     accts.length > 0 && btn('Google Photos', photosDialog, 'wide', 'image'),
+    accts.length > 0 && h('div', { class: 'side-tools' }, btn('Trash', openTrash, 'quiet', 'trash'), btn('Shared links', sharesDialog, 'quiet', 'link'), btn('Duplicates', openDupes, 'quiet', 'copy')),
     h('p', { class: 'muted small note' }, 'Each account’s space is shared with its Gmail and Google Photos.'),
     h('div', { class: 'side-foot' }, btn(`${bioName()} lock`, passkeyDialog, 'quiet', 'lock'), btn('Sign out', signOut, 'quiet', 'logout')),
   );
+}
+
+async function setHidden(a, hidden) {
+  try {
+    await api('/api/accounts/hide', { id: a.id, hidden });
+    toast(
+      hidden
+        ? `${a.email} is hidden. Its files no longer show in All files, search, Trash or Duplicates, and new uploads skip it. Click it in the storage panel to see its files.`
+        : `${a.email} shows in the file list again`,
+    );
+    await loadAccounts();
+    if (!special()) loadList();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
 }
 
 async function setUploads(a, allow) {
@@ -294,6 +326,11 @@ function accountMenu(anchor, a) {
     state.only === a.id
       ? { icon: 'storage', label: 'Show all accounts', run: () => setOnly(null) }
       : { icon: 'eye', label: 'Show only this account', run: () => setOnly(a.id) },
+    {
+      icon: a.hidden ? 'eye' : 'x',
+      label: a.hidden ? 'Show in file list' : 'Hide from file list',
+      run: () => setHidden(a, !a.hidden),
+    },
     {
       icon: a.noUpload ? 'upload' : 'lock',
       label: a.noUpload ? 'Allow uploads to this account' : 'Stop uploads to this account',
@@ -354,6 +391,10 @@ const chainOf = (stack) => stack.slice(1).map((s) => ({ name: s.name, ids: s.ids
 const samePath = (a, b) => a.length === b.length && a.every((s, i) => s.name === b[i].name);
 const saveHistory = () => history.replaceState({ stack: state.stack }, '');
 
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const isFolderish = (it) => it.kind === 'folder' || it.mimeType === FOLDER_MIME;
+const special = () => !!(state.gphotos || state.trash || state.dupes);
+
 function navigate(stack) {
   state.stack = stack;
   history.pushState({ stack }, '');
@@ -362,6 +403,8 @@ function navigate(stack) {
 
 function resetView() {
   state.gphotos = null;
+  state.trash = false;
+  state.dupes = null;
   state.search = '';
   $('#search').value = '';
   state.items = null;
@@ -377,11 +420,26 @@ async function loadList() {
   state.anchor = state.cursor = null;
   render();
   try {
-    const res = state.search
-      ? await api(`/api/search?q=${encodeURIComponent(state.search)}`)
-      : await api('/api/list', { chain: chainOf(state.stack) });
+    if (state.dupes) {
+      const r = await api('/api/duplicates');
+      if (seq !== listSeq) return;
+      r.groups.forEach((g) => g.files.forEach((x) => (x.kind = 'file')));
+      state.dupes = { ...r, ready: true };
+      state.errors = r.errors || [];
+      state.truncated = false;
+      state.items = { folders: [], files: [] };
+      $('#list').classList.remove('loading');
+      render();
+      return;
+    }
+    const res = state.trash
+      ? await api(`/api/trash${state.only ? `?include=${state.only}` : ''}`)
+      : state.search
+        ? await api(`/api/search?q=${encodeURIComponent(state.search)}${state.only ? `&include=${state.only}` : ''}`)
+        : await api('/api/list', { chain: chainOf(state.stack), include: state.only || undefined });
     if (seq !== listSeq) return;
-    if (!state.search && state.stack.length > 1) {
+    if (state.trash) res.files = (res.files || []).map((x) => ({ ...x, modifiedTime: x.trashedTime || x.modifiedTime, trashed: true }));
+    if (!state.trash && !state.search && state.stack.length > 1) {
       state.stack[state.stack.length - 1].ids = res.ids || {};
       saveHistory();
     }
@@ -410,8 +468,8 @@ function sortedItems() {
   }[key];
   const by = (a, b) => cmp(a, b) * dir || byName(a, b);
   // When one account is chosen, show only what it holds (a merged folder counts if it exists there).
-  const only = state.gphotos ? null : state.only;
-  const keep = (it) => !only || (it.kind === 'folder' ? only in it.ids : it.acct === only);
+  const only = state.gphotos || state.dupes ? null : state.only;
+  const keep = (it) => !only || (it.kind === 'folder' ? only in it.ids : it.split ? it.splitAccts.includes(only) : it.acct === only);
   return [...state.items.folders.filter(keep).sort(by), ...state.items.files.filter(keep).sort(by)];
 }
 
@@ -424,6 +482,7 @@ function setOnly(id) {
   closeSidebar();
   renderSidebar();
   render();
+  if (!special() && (state.accounts || []).some((a) => a.hidden)) loadList();
 }
 
 // ---------------------------------------------------------------- rendering the file area
@@ -437,9 +496,18 @@ function render() {
 
 function renderCrumbs() {
   const box = $('#crumbs');
+  if (state.trash || state.dupes) {
+    const here = state.stack[state.stack.length - 1];
+    fill(box, 
+      h('button', { class: 'crumb', type: 'button', onclick: () => navigate(state.stack) }, here.name),
+      icon('chevron'),
+      h('span', { class: 'crumb current', 'aria-current': 'page' }, state.trash ? 'Trash' : 'Duplicates'),
+    );
+    return;
+  }
   if (state.gphotos) {
     const here = state.stack[state.stack.length - 1];
-    box.replaceChildren(
+    fill(box, 
       h('button', { class: 'crumb', type: 'button', onclick: () => navigate(state.stack) }, here.name),
       icon('chevron'),
       h('span', { class: 'crumb current', 'aria-current': 'page' }, 'Google Photos'),
@@ -447,7 +515,7 @@ function renderCrumbs() {
     return;
   }
   if (state.search) {
-    box.replaceChildren(h('span', { class: 'crumb current' }, 'Search results'));
+    fill(box, h('span', { class: 'crumb current' }, 'Search results'));
     return;
   }
   const parts = [];
@@ -460,7 +528,7 @@ function renderCrumbs() {
         : h('button', { class: 'crumb', type: 'button', onclick: () => navigate(state.stack.slice(0, i + 1)) }, s.name),
     );
   });
-  box.replaceChildren(...parts);
+  fill(box, ...parts);
   box.scrollLeft = box.scrollWidth;
 }
 
@@ -478,7 +546,7 @@ function renderToolbar() {
   if (state.picking) {
     const p = state.picking;
     bar.className = 'toolbar banner';
-    bar.replaceChildren(
+    fill(bar, 
       grow(`Choose photos in the Google Photos window (${p.email}), then press Done there.`),
       h('a', { class: 'btn', href: p.uri, target: '_blank', rel: 'noopener' }, 'Open picker'),
       btn('Cancel', () => {
@@ -490,7 +558,7 @@ function renderToolbar() {
   }
   if (state.moving) {
     bar.className = 'toolbar banner';
-    bar.replaceChildren(
+    fill(bar, 
       grow(`Moving ${plural(state.moving.length, 'item')}. Open the folder they should go to.`),
       btn('Cancel', () => {
         state.moving = null;
@@ -502,20 +570,35 @@ function renderToolbar() {
   }
   if (sel.length) {
     bar.className = 'toolbar banner';
-    bar.replaceChildren(
+    fill(bar, 
       grow(`${sel.length} selected`, 'strong'),
       sel.every(isDownloadable) && iconBtn('download', 'Download', () => downloadMany(sel)),
-      !state.gphotos && iconBtn('move', 'Move', () => startMove(sel)),
-      !state.gphotos && iconBtn('trash', 'Delete', () => removeItems(sel)),
+      !special() && iconBtn('move', 'Move', () => startMove(sel)),
+      !special() && iconBtn('trash', 'Delete', () => removeItems(sel)),
+      state.trash && btn('Restore', () => restoreItems(sel), '', 'refresh'),
+      state.trash && iconBtn('trash', 'Delete forever', () => deleteForever(sel)),
       iconBtn('x', 'Clear selection', () => setSelection([])),
     );
     return;
   }
   bar.className = 'toolbar';
+  if (state.dupes) {
+    fill(bar, btn('Scan again', loadList, '', 'refresh'), h('span', { class: 'grow' }), btn('Back to files', () => navigate(state.stack)));
+    return;
+  }
+  if (state.trash) {
+    fill(bar, 
+      btn('Empty trash', emptyAllTrash, 'danger-outline', 'trash'),
+      h('span', { class: 'grow' }),
+      iconBtn('refresh', 'Refresh', loadList),
+      btn('Back to files', () => navigate(state.stack)),
+    );
+    return;
+  }
   if (state.gphotos) {
     const g = state.gphotos;
     const a = (state.accounts || []).find((x) => x.id === g.acct);
-    bar.replaceChildren(
+    fill(bar, 
       a && btn('Pick more', () => pickPhotos(a), 'primary', 'image'),
       a && btn('Open Google Photos', () => openGooglePhotos(a), '', 'external'),
       h('span', { class: 'grow' }),
@@ -525,7 +608,7 @@ function renderToolbar() {
   }
   if (state.search) {
     const n = state.items ? state.items.files.length : 0;
-    bar.replaceChildren(
+    fill(bar, 
       grow(state.items ? `${plural(n, 'file')} matching “${state.search}”` : 'Searching…'),
       btn('Clear search', resetView),
     );
@@ -536,14 +619,14 @@ function renderToolbar() {
   const folder = btn('New folder', newFolder, 'new-folder', 'folderPlus');
   folder.setAttribute('aria-label', 'New folder');
   const onlyAcct = state.only && (state.accounts || []).find((x) => x.id === state.only);
-  const allOff = !!state.accounts?.length && state.accounts.every((x) => x.noUpload);
+  const allOff = !!state.accounts?.length && state.accounts.every((x) => x.noUpload || x.hidden) && !onlyAcct?.hidden;
   upload.disabled = folder.disabled = noAccounts || !!onlyAcct?.noUpload || allOff;
   if (onlyAcct?.noUpload) upload.title = folder.title = 'Uploads to this account are turned off (see its menu)';
   else if (allOff) upload.title = folder.title = 'Uploads are turned off for every account';
   // "Upload to": automatic (most free space) or one chosen account. Hidden while showing only
   // one account, because then that account is the destination anyway.
   const dest = !state.only && !noAccounts && destButton();
-  bar.replaceChildren(upload, folder, dest, h('span', { class: 'grow' }), iconBtn('refresh', 'Refresh', refreshAll));
+  fill(bar, upload, folder, dest, h('span', { class: 'grow' }), iconBtn('refresh', 'Refresh', refreshAll));
 }
 
 // On phones a plain file picker often opens only the photo gallery, so PDFs and other
@@ -555,7 +638,12 @@ function pickFiles(accept) {
 }
 
 function chooseUpload(anchor) {
-  if (!matchMedia('(pointer: coarse)').matches) return pickFiles('');
+  if (!matchMedia('(pointer: coarse)').matches) {
+    return openMenu(anchor, [
+      { icon: 'file', label: 'Files', run: () => pickFiles('') },
+      { icon: 'folder', label: 'Folder (with everything inside)', run: () => $('#folder-input').click() },
+    ]);
+  }
   openMenu(anchor, [
     { icon: 'image', label: 'Photos & videos', run: () => pickFiles('image/*,video/*') },
     { icon: 'file', label: 'Files (PDF, documents, anything)', run: () => pickFiles('*/*') },
@@ -598,13 +686,19 @@ function destMenu(anchor) {
     { icon: tick(!state.uploadTo), label: 'Automatic (most free space)', run: () => setUploadTo(null) },
     ...(state.accounts || []).map((a) => ({
       icon: tick(state.uploadTo === a.id),
-      label: a.noUpload
+      label: a.hidden
+        ? `${a.email} · hidden`
+        : a.noUpload
         ? `${a.email} · uploads off`
+        : fullness(a) >= PAUSE_AT
+          ? `${a.email} · full (uploads paused)`
         : a.error
           ? `${a.email} · not reachable`
           : `${a.email} · ${a.limit == null ? 'no limit' : `${fmtBytes(a.free)} free`}`,
       run: () =>
-        a.noUpload
+        a.hidden
+          ? toast(`${a.email} is hidden. Show it in the file list first, or open it on its own and upload there.`, 'error')
+          : a.noUpload
           ? toast(`Uploads to ${a.email} are turned off. Turn them on from its menu first.`, 'error')
           : setUploadTo(a.id),
     })),
@@ -616,6 +710,9 @@ function refreshAll() {
   loadList();
 }
 
+// Accounts whose almost-full warning was hidden (until the app is opened again).
+const dismissedFull = new Set();
+
 function renderNotices() {
   const out = state.errors.map((e) =>
     h(
@@ -626,6 +723,26 @@ function renderNotices() {
       e.reconnect && btn('Reconnect', connectAccount),
     ),
   );
+  const nearlyFull = (state.accounts || []).filter((a) => fullness(a) >= WARN_AT && !dismissedFull.has(a.id));
+  if (nearlyFull.length && !state.gphotos) {
+    const list = nearlyFull.map((a) => `${a.email} (${Math.floor(fullness(a) * 100)}%)`).join(', ');
+    out.push(
+      h(
+        'div',
+        { class: 'notice' },
+        icon('alert'),
+        h(
+          'span',
+          { class: 'grow' },
+          `Almost full: ${list}. When an account is full, its Gmail stops receiving email. DrivePool stops uploading to an account at 95%; free space by deleting files or emptying its trash.`,
+        ),
+        iconBtn('x', 'Hide this warning', () => {
+          nearlyFull.forEach((a) => dismissedFull.add(a.id));
+          renderNotices();
+        }),
+      ),
+    );
+  }
   if (state.only && !state.gphotos) {
     out.push(
       h(
@@ -637,9 +754,38 @@ function renderNotices() {
           { class: 'grow' },
           (state.accounts || []).find((x) => x.id === state.only)?.noUpload
             ? `Showing only ${acctEmail(state.only)}. Uploads to this account are turned off.`
+            : (state.accounts || []).find((x) => x.id === state.only)?.hidden
+              ? `Showing only ${acctEmail(state.only)}, which is hidden from All files. New uploads and folders made here go to this account.`
             : `Showing only ${acctEmail(state.only)}. New uploads and folders go to this account.`,
         ),
         btn('Show all accounts', () => setOnly(null)),
+      ),
+    );
+  }
+  if (state.dupes?.ready && state.dupes.groups.length) {
+    out.push(
+      h(
+        'div',
+        { class: 'notice info' },
+        icon('copy'),
+        h(
+          'span',
+          { class: 'grow' },
+          `Found ${plural(state.dupes.groups.length, 'group')} of identical files. Deleting the extra copies would free ${fmtBytes(state.dupes.wasted)}. Deleted copies go to the trash.`,
+        ),
+      ),
+    );
+  }
+  if (state.dupes?.truncated) {
+    out.push(h('div', { class: 'notice' }, icon('alert'), h('span', null, 'Your drives are very large, so only part of them was scanned.')));
+  }
+  if (state.trash) {
+    out.push(
+      h(
+        'div',
+        { class: 'notice info' },
+        icon('trash'),
+        h('span', { class: 'grow' }, 'Deleted items from all accounts. They still use space until they are deleted for good; Google empties each trash after 30 days.'),
       ),
     );
   }
@@ -660,7 +806,7 @@ function renderNotices() {
   if (state.truncated) {
     out.push(h('div', { class: 'notice' }, icon('alert'), h('span', null, 'This folder is very large, so only the first few thousand items are shown.')));
   }
-  $('#notices').replaceChildren(...out);
+  fill($('#notices'), ...out);
 }
 
 function emptyState(iconName, title, text, action) {
@@ -689,7 +835,7 @@ function aaePhoto(it) {
     (x) => x !== it && x.kind === 'file' && /^(image|video)\//.test(x.mimeType) && x.name.replace(/\.[^.]+$/, '').replace(/^(IMG_)E(\d+)$/i, '$1$2').toLowerCase() === base,
   );
 }
-const acctsOf = (it) => (it.kind === 'folder' ? Object.keys(it.ids) : [it.acct]);
+const acctsOf = (it) => (it.kind === 'folder' ? Object.keys(it.ids) : it.split ? it.splitAccts : [it.acct]);
 
 // Google serves thumbnails at several widths; ask for the smallest that still looks sharp.
 function thumbSize(px) {
@@ -700,6 +846,7 @@ const gpUrl = (it, s) => `/api/gp/${it.acct}?u=${encodeURIComponent(it.gp)}&s=${
 const thumbUrl = (it, size) => (it.gp ? gpUrl(it, size) : `/api/thumb/${it.acct}/${it.id}?s=${size}`);
 
 function renderList() {
+  if (state.dupes) return renderDupes();
   const box = $('#list');
   const head = $('#list-head');
   head.hidden = true;
@@ -709,7 +856,7 @@ function renderList() {
   box.removeAttribute('role');
 
   if (state.accounts && !state.accounts.length) {
-    box.replaceChildren(
+    fill(box, 
       emptyState(
         'storage',
         'Connect your first Google account',
@@ -720,15 +867,17 @@ function renderList() {
     return;
   }
   if (!state.items) {
-    box.replaceChildren(h('div', { class: 'empty' }, h('p', { class: 'muted' }, 'Loading…')));
+    fill(box, h('div', { class: 'empty' }, h('p', { class: 'muted' }, 'Loading…')));
     return;
   }
   const items = sortedItems();
   if (!items.length) {
-    box.replaceChildren(
+    fill(box, 
       state.search
         ? emptyState('search', 'Nothing found', `No file names contain “${state.search}”.`)
-        : state.only && !state.gphotos && sortedItemsUnfiltered()
+        : state.trash
+          ? emptyState('trash', 'Trash is empty', 'Deleted files appear here until they are deleted for good.')
+          : state.only && !state.gphotos && sortedItemsUnfiltered()
           ? emptyState('folder', `Nothing from ${acctEmail(state.only)} here`, 'Other accounts have files in this folder.', btn('Show all accounts', () => setOnly(null)))
           : emptyState('folder', 'This folder is empty', 'Drop files here, or use Upload.'),
     );
@@ -761,7 +910,7 @@ function renderList() {
       );
     };
     head.hidden = false;
-    head.replaceChildren(
+    fill(head, 
       h(
         'label',
         { class: 'check' },
@@ -780,7 +929,7 @@ function renderList() {
     );
   }
 
-  box.replaceChildren(
+  fill(box, 
     ...items.map((it) => {
       const el = grid ? tile(it) : row(it);
       bindItem(el, it);
@@ -797,7 +946,7 @@ function refreshList() {
 
 // Colour family for a file, so PDFs, documents, sheets, videos... are recognisable at a glance.
 function kindOf(it) {
-  if (it.kind === 'folder') return 'folder';
+  if (isFolderish(it)) return 'folder';
   const m = it.mimeType || '';
   const ext = (it.name.match(/\.([a-z0-9]{1,5})$/i)?.[1] || '').toLowerCase();
   if (m === 'application/pdf' || ext === 'pdf') return 'pdf';
@@ -827,14 +976,14 @@ function avatar(a) {
 }
 
 function typeIcon(it) {
-  if (it.kind === 'folder') return 'folder';
+  if (isFolderish(it)) return 'folder';
   const type = it.mimeType.split('/')[0];
   return type === 'image' || type === 'video' || type === 'audio' ? type : 'file';
 }
 
 // A thumbnail when Google has one, otherwise an icon for the kind of file.
 function visual(it, size) {
-  const glyph = h('span', { class: `glyph k-${kindOf(it)} ${it.kind === 'folder' ? 'is-folder' : ''}` }, icon(typeIcon(it)));
+  const glyph = h('span', { class: `glyph k-${kindOf(it)} ${isFolderish(it) ? 'is-folder' : ''}` }, icon(typeIcon(it)));
   if (it.kind !== 'file' || !it.thumb) return glyph;
   const img = h('img', { class: 'thumb', alt: '', loading: 'lazy', src: thumbUrl(it, size) });
   img.draggable = false;
@@ -1030,9 +1179,11 @@ function onKey(e) {
     } else if (sel.length) {
       setSelection([]);
     }
-  } else if (key === 'Delete' && sel.length && !state.gphotos) {
+  } else if (key === 'Delete' && sel.length && state.trash) {
+    deleteForever(sel);
+  } else if (key === 'Delete' && sel.length && !special()) {
     removeItems(sel);
-  } else if (key === 'F2' && sel.length === 1 && !state.gphotos) {
+  } else if (key === 'F2' && sel.length === 1 && !special()) {
     e.preventDefault();
     renameItem(sel[0]);
   } else if (key === 'Enter' && sel.length === 1 && !e.target.closest('button, a, .check')) {
@@ -1041,7 +1192,7 @@ function onKey(e) {
   } else if (key === ' ' && e.target.matches?.('.tile, .row')) {
     e.preventDefault();
     for (const [it, el] of state.els) if (el === e.target) toggleSelect(it);
-  } else if (key === 'Backspace' && state.gphotos) {
+  } else if (key === 'Backspace' && special()) {
     navigate(state.stack);
   } else if (key === 'Backspace' && state.stack.length > 1 && !state.search) {
     navigate(state.stack.slice(0, -1));
@@ -1154,6 +1305,7 @@ function sortMenu(anchor) {
 // ---------------------------------------------------------------- item actions
 
 function fileUrl(f, inline) {
+  if (f.split) return `/api/split/${f.id}?name=${encodeURIComponent(f.name)}${inline ? '&inline=1' : ''}`;
   if (f.gp) {
     const video = f.mimeType.startsWith('video/');
     return inline ? gpUrl(f, video ? 'video' : 'full') : `${gpUrl(f, video ? 'video' : 'download')}&dl=1`;
@@ -1166,6 +1318,7 @@ function googleUrl(f) {
 }
 
 function openItem(it) {
+  if (it.trashed && isFolderish(it)) return toast('Restore this folder to open it');
   if (it.kind === 'folder') {
     if (state.moving?.includes(it)) return toast('That folder is one of the items being moved');
     return navigate([...state.stack, { name: it.name, ids: it.ids }]);
@@ -1202,6 +1355,14 @@ async function downloadMany(items) {
 // `anchor` is the button that was pressed, or { x, y } for a right-click.
 function itemMenu(anchor, it) {
   const group = state.selected.has(it) && state.selected.size > 1 ? [...state.selected] : null;
+  if (it.trashed) {
+    const items = group || [it];
+    return openMenu(anchor, [
+      !group && isPreviewable(it) && { icon: 'eye', label: 'Preview', run: () => preview(it) },
+      { icon: 'refresh', label: group ? `Restore ${items.length} items` : 'Restore', run: () => restoreItems(items) },
+      { icon: 'trash', label: 'Delete forever', danger: true, run: () => deleteForever(items) },
+    ]);
+  }
   if (it.gp) {
     // Picked Google Photos can only be looked at and downloaded.
     const files = group || [it];
@@ -1214,6 +1375,7 @@ function itemMenu(anchor, it) {
     return openMenu(anchor, [
       group.every(isDownloadable) && { icon: 'download', label: `Download ${group.length} files`, run: () => downloadMany(group) },
       { icon: 'move', label: `Move ${group.length} items`, run: () => startMove(group) },
+      group.every(canMoveAcross) && { icon: 'storage', label: `Move ${group.length} items to another account…`, run: () => transferDialog(group) },
       { icon: 'trash', label: `Delete ${group.length} items`, danger: true, run: () => removeItems(group) },
     ]);
   }
@@ -1223,10 +1385,431 @@ function itemMenu(anchor, it) {
     isPreviewable(it) && { icon: 'eye', label: 'Preview', run: () => preview(it) },
     isDownloadable(it) && { icon: 'download', label: 'Download', run: () => download(it) },
     file && it.link && { icon: 'external', label: 'Open in Google Drive', run: () => window.open(googleUrl(it), '_blank', 'noopener') },
+    !isNative(it) && !it.split && { icon: 'link', label: 'Share link…', run: () => shareDialog(it) },
     { icon: 'edit', label: 'Rename', run: () => renameItem(it) },
     { icon: 'move', label: 'Move', run: () => startMove([it]) },
+    canMoveAcross(it) && { icon: 'storage', label: 'Move to another account…', run: () => transferDialog([it]) },
     { icon: 'trash', label: 'Delete', danger: true, run: () => removeItems([it]) },
   ]);
+}
+
+// ---------------------------------------------------------------- moving between accounts
+
+const canMoveAcross = (it) => !it.gp && !it.trashed && !it.split && (it.kind === 'folder' || !isNative(it));
+
+function transferDialog(items) {
+  const dlg = $('#dlg');
+  const from = new Set(items.flatMap((it) => (it.kind === 'folder' ? Object.keys(it.ids) : [it.acct])));
+  const choices = (state.accounts || []).filter((a) => !a.error);
+  const row = (label, sub, to, disabled) =>
+    h(
+      'button',
+      {
+        class: 'pick-row',
+        type: 'button',
+        disabled,
+        onclick: () => {
+          dlg.close('');
+          queueTransfers(items, to);
+        },
+      },
+      to ? dot(to) : icon('storage'),
+      h('span', { class: 'grow' }, h('div', null, label), h('div', { class: 'muted small' }, sub)),
+    );
+  showDialog(
+    h(
+      'div',
+      null,
+      h('h2', null, items.length === 1 ? `Move “${items[0].name}” to another account` : `Move ${plural(items.length, 'item')} to another account`),
+      h(
+        'p',
+        { class: 'muted small' },
+        'Each file is copied inside Google, checked, and then deleted from the account it was in, so that space is freed. Folders keep their structure.',
+      ),
+      h(
+        'div',
+        { class: 'pick-list' },
+        row('Automatic', 'The account with the most room for each file', null, false),
+        choices.map((a) => {
+          const only = from.size === 1 && from.has(a.id);
+          const sub = a.hidden
+            ? 'hidden'
+            : a.noUpload
+            ? 'uploads turned off'
+            : only
+              ? 'already here'
+              : a.limit == null
+                ? 'no limit'
+                : `${fmtBytes(a.room ?? a.free)} available`;
+          return row(a.email, sub, a.id, a.noUpload || a.hidden || only);
+        }),
+      ),
+      h('div', { class: 'dialog-actions' }, btn('Cancel', () => dlg.close(''))),
+    ),
+  );
+}
+
+async function queueTransfers(items, to) {
+  const toLabel = to ? acctEmail(to) : 'another account';
+  const base = chainOf(state.stack);
+  const add = (entry) => state.uploads.push({ sent: 0, status: 'queued', stack: state.stack.map((s) => ({ ...s })), ...entry });
+  state.uploadsCollapsed = false;
+  for (const it of items) {
+    if (it.kind !== 'folder') {
+      if (it.acct === to) continue;
+      add({ transfer: true, file: null, name: it.name, size: it.size || 0, acct: it.acct, id: it.id, to, toLabel, chain: base });
+      continue;
+    }
+    for (const [acct, fid] of Object.entries(it.ids)) {
+      if (acct === to) continue;
+      let files;
+      try {
+        files = (await api('/api/transfer/list', { acct, id: fid })).files;
+      } catch (e) {
+        toast(e.message, 'error');
+        continue;
+      }
+      const entries = files.map((f) => ({
+        transfer: true,
+        file: null,
+        name: [it.name, ...f.path, f.name].join(' / '),
+        size: f.size || 0,
+        acct,
+        id: f.id,
+        to,
+        toLabel,
+        chain: [...base, { name: it.name, ids: {} }, ...f.path.map((name) => ({ name, ids: {} }))],
+      }));
+      entries.forEach(add);
+      // afterwards, remove the (now empty) folder from the old account
+      add({ cleanup: true, file: null, name: `${it.name} (from ${acctEmail(acct)})`, size: 0, acct, id: fid, waitFor: state.uploads.slice(-entries.length) });
+    }
+  }
+  renderUploads();
+  pump();
+}
+
+async function runTransfer(u) {
+  u.status = 'uploading';
+  renderUploads();
+  try {
+    const r = await api('/api/transfer', { acct: u.acct, id: u.id, to: u.to || undefined, chain: u.chain });
+    u.email = r.email;
+    u.sent = u.size;
+    u.status = 'done';
+  } catch (e) {
+    u.status = 'error';
+    u.error = e.message;
+  }
+}
+
+async function runCleanup(u) {
+  u.status = 'uploading';
+  renderUploads();
+  const allMoved = (u.waitFor || []).every((x) => x.status === 'done');
+  if (!allMoved) {
+    u.status = 'done';
+    u.note = 'Kept the old folder, because some files were not moved';
+    return;
+  }
+  try {
+    await api('/api/trash', { items: [{ acct: u.acct, id: u.id }] });
+    u.status = 'done';
+    u.note = 'Removed the empty folder from the old account';
+  } catch (e) {
+    u.status = 'error';
+    u.error = e.message;
+  }
+}
+
+// ---------------------------------------------------------------- share links
+
+const shareUrl = (id) => `${location.origin}/s/${id}`;
+const EXPIRY = [
+  [1, '1 day'],
+  [7, '7 days'],
+  [30, '30 days'],
+  [0, 'Never'],
+];
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Link copied');
+  } catch {
+    toast('Select the link and copy it', 'error');
+  }
+}
+
+function linkBox(url) {
+  const input = h('input', { type: 'text', value: url, readOnly: true, class: 'link-input', onfocus: (e) => e.target.select() });
+  return h(
+    'div',
+    { class: 'link-box' },
+    input,
+    btn('Copy', () => copyText(url), 'primary', 'link'),
+    navigator.share && btn('Send…', () => navigator.share({ url }).catch(() => {}), '', 'external'),
+  );
+}
+
+function shareDialog(it) {
+  const dlg = $('#dlg');
+  let days = 7;
+  const choices = h(
+    'div',
+    { class: 'seg-choice', role: 'radiogroup', 'aria-label': 'Link works for' },
+    EXPIRY.map(([d, label]) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          role: 'radio',
+          'aria-checked': String(d === days),
+          class: d === days ? 'on' : '',
+          onclick: (e) => {
+            days = d;
+            choices.querySelectorAll('button').forEach((b) => {
+              const on = b === e.currentTarget;
+              b.classList.toggle('on', on);
+              b.setAttribute('aria-checked', String(on));
+            });
+          },
+        },
+        label,
+      ),
+    ),
+  );
+  const result = h('div');
+  const create = btn('Create link', async () => {
+    create.disabled = true;
+    try {
+      const body = isFolderish(it) ? { folder: { name: it.name, ids: it.ids }, days } : { acct: it.acct, id: it.id, days };
+      const share = await api('/api/shares/create', body);
+      fill(result, 
+        h('p', { class: 'muted small' }, share.expires ? `Works until ${dateFmt.format(new Date(share.expires))}.` : 'Works until you remove it.'),
+        linkBox(shareUrl(share.id)),
+      );
+      create.hidden = choices.hidden = true;
+      copyText(shareUrl(share.id));
+    } catch (e) {
+      toast(e.message, 'error');
+      create.disabled = false;
+    }
+  }, 'primary', 'link');
+  showDialog(
+    h(
+      'div',
+      null,
+      h('h2', null, `Share “${it.name}”`),
+      h(
+        'p',
+        { class: 'muted small' },
+        isFolderish(it)
+          ? 'Anyone with the link can see the files in this folder and download them, without signing in. Folders inside it are not included.'
+          : 'Anyone with the link can download this file without signing in.',
+      ),
+      h('div', { class: 'field' }, h('span', null, 'Link works for'), choices),
+      create,
+      result,
+      h('div', { class: 'dialog-actions' }, btn('Close', () => dlg.close(''))),
+    ),
+  );
+}
+
+async function sharesDialog() {
+  const dlg = $('#dlg');
+  let shares = [];
+  try {
+    shares = (await api('/api/shares')).shares;
+  } catch (e) {
+    return toast(e.message, 'error');
+  }
+  closeSidebar();
+  const rows = shares
+    .sort((a, b) => b.created - a.created)
+    .map((x) =>
+      h(
+        'li',
+        { class: 'gp-row' },
+        icon(x.folder ? 'folder' : 'file'),
+        h(
+          'span',
+          { class: 'grow gp-email' },
+          h('div', { class: 'gp-email', title: x.name }, x.name),
+          h('div', { class: 'muted small' }, x.expires ? `until ${dateFmt.format(new Date(x.expires))}` : 'no expiry'),
+        ),
+        iconBtn('link', `Copy link to ${x.name}`, () => copyText(shareUrl(x.id))),
+        iconBtn('trash', `Remove link to ${x.name}`, async (e) => {
+          const li = e.currentTarget.closest('li');
+          try {
+            await api('/api/shares/remove', { id: x.id });
+            li.remove();
+            toast('Link removed; it no longer works');
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        }),
+      ),
+    );
+  showDialog(
+    h(
+      'div',
+      null,
+      h('h2', null, 'Shared links'),
+      h('p', { class: 'muted small' }, 'Anyone with one of these links can download what it points to. Remove a link to stop it working.'),
+      rows.length ? h('ul', { class: 'gp-list' }, rows) : h('p', { class: 'muted small' }, 'No links yet. Use “Share link…” in a file or folder menu.'),
+      h('div', { class: 'dialog-actions' }, btn('Close', () => dlg.close(''))),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- duplicates
+
+function openDupes() {
+  history.pushState({ stack: state.stack }, '');
+  state.gphotos = null;
+  state.trash = false;
+  state.dupes = { ready: false, groups: [] };
+  state.search = '';
+  $('#search').value = '';
+  state.items = null;
+  closeSidebar();
+  loadList();
+}
+
+function renderDupes() {
+  const box = $('#list');
+  $('#list-head').hidden = true;
+  state.els = new Map();
+  state.visible = [];
+  box.classList.remove('grid', 'details');
+  box.removeAttribute('role');
+  const d = state.dupes;
+  if (!d.ready) {
+    fill(box, emptyState('copy', 'Looking for duplicates…', 'Checking every file in every account. This can take a little while.'));
+    return;
+  }
+  if (!d.groups.length) {
+    fill(box, emptyState('check', 'No duplicates found', 'No file is stored more than once across your accounts.'));
+    return;
+  }
+  fill(
+    box,
+    d.groups.map((g) =>
+      h(
+        'section',
+        { class: 'dupe' },
+        h(
+          'header',
+          null,
+          h('div', { class: 'grow' }, h('strong', null, `${g.files.length} identical copies · ${fmtBytes(g.size)} each`), h('div', { class: 'muted small' }, `${fmtBytes(g.wasted)} could be freed`)),
+          btn(`Keep oldest, delete ${g.files.length - 1}`, () => deleteCopies(g, g.files.slice(1)), 'keep-oldest'),
+        ),
+        h(
+          'ul',
+          null,
+          g.files.map((x, i) =>
+            h(
+              'li',
+              { class: 'dupe-row' },
+              visual(x, 220),
+              h(
+                'div',
+                { class: 'grow dupe-info' },
+                h('button', { class: 'dupe-name', type: 'button', title: x.name, onclick: () => openItem(x) }, x.name),
+                h('div', { class: 'muted small' }, dot(x.acct), ` ${acctEmail(x.acct)} · in ${x.folder} · ${fmtDate(x.modifiedTime)}${i === 0 ? ' · oldest' : ''}`),
+              ),
+              iconBtn('trash', `Delete this copy of ${x.name}`, () => deleteCopies(g, [x])),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+async function deleteCopies(group, files) {
+  const ok = await confirmBox({
+    title: files.length === 1 ? `Delete this copy of “${files[0].name}”?` : `Delete ${files.length} copies?`,
+    message: `${files.length === 1 ? 'It goes' : 'They go'} to the Google Drive trash. ${group.files.length - files.length === 0 ? 'No copy will be left.' : 'The other copy stays where it is.'}`,
+    action: 'Delete',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const failed = await inBatches('/api/trash', files.map((x) => ({ acct: x.acct, id: x.id })), {}, 20);
+    if (failed.length) toast(failed[0], 'error');
+    else toast(`Deleted ${plural(files.length, 'copy').replace('copys', 'copies')}`);
+  } catch (e) {
+    return toast(e.message, 'error');
+  }
+  const d = state.dupes;
+  group.files = group.files.filter((x) => !files.includes(x));
+  group.wasted = group.size * Math.max(0, group.files.length - 1);
+  d.groups = d.groups.filter((g) => g.files.length > 1);
+  d.wasted = d.groups.reduce((sum, g) => sum + g.wasted, 0);
+  render();
+  loadAccounts();
+}
+
+function openTrash() {
+  history.pushState({ stack: state.stack }, '');
+  state.gphotos = null;
+  state.dupes = null;
+  state.trash = true;
+  state.search = '';
+  $('#search').value = '';
+  state.items = null;
+  closeSidebar();
+  loadList();
+}
+
+async function restoreItems(items) {
+  try {
+    const failed = await inBatches('/api/restore', items.map((it) => ({ acct: it.acct, id: it.id })), {}, 20);
+    if (failed.length) toast(`${plural(failed.length, 'item')} could not be restored: ${failed[0]}`, 'error');
+    else toast(`Restored ${plural(items.length, 'item')} to where they were`);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+  loadList();
+}
+
+async function deleteForever(items) {
+  const what = items.length === 1 ? `“${items[0].name}”` : plural(items.length, 'item');
+  const ok = await confirmBox({
+    title: `Delete ${what} forever?`,
+    message: 'This frees the space right away and cannot be undone.',
+    action: 'Delete forever',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const failed = await inBatches('/api/delete-forever', items.map((it) => ({ acct: it.acct, id: it.id })), {}, 20);
+    if (failed.length) toast(`${plural(failed.length, 'item')} could not be deleted: ${failed[0]}`, 'error');
+    else toast(`Deleted ${what} forever`);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+  loadList();
+  loadAccounts();
+}
+
+async function emptyAllTrash() {
+  const accts = (state.accounts || []).filter((a) => !a.error);
+  const ok = await confirmBox({
+    title: 'Empty the trash of every account?',
+    message: 'Everything in the trash is deleted for good and its space is freed. This cannot be undone.',
+    action: 'Empty trash',
+    danger: true,
+  });
+  if (!ok) return;
+  const results = await Promise.allSettled(accts.map((a) => api('/api/accounts/empty-trash', { id: a.id })));
+  const failed = results.filter((r) => r.status === 'rejected');
+  if (failed.length) toast(failed[0].reason.message, 'error');
+  else toast('Trash emptied');
+  loadList();
+  loadAccounts();
 }
 
 // Sends refs to an endpoint in batches the server accepts, and reports partial failures.
@@ -1255,7 +1838,9 @@ async function removeItems(items) {
   const what = items.length === 1 ? `“${items[0].name}”` : plural(items.length, 'item');
   const ok = await confirmBox({
     title: `Delete ${what}?`,
-    message: 'It goes to the Google Drive trash, where it can be restored for 30 days. Space is freed once the trash is emptied.',
+    message: items.some((it) => it.split)
+      ? 'Split files are deleted for good right away. Anything else goes to the Google Drive trash, where it can be restored for 30 days.'
+      : 'It goes to the Google Drive trash, where it can be restored for 30 days. Space is freed once the trash is emptied.',
     action: 'Delete',
     danger: true,
   });
@@ -1386,7 +1971,7 @@ function openMenu(anchor, entries) {
 function showDialog(content) {
   const dlg = $('#dlg');
   return new Promise((resolve) => {
-    dlg.replaceChildren(content);
+    fill(dlg, content);
     dlg.returnValue = '';
     if (!dlg.open) dlg.showModal();
     // The "close" event of a dialog that was just closed arrives a moment later. If this
@@ -1449,7 +2034,7 @@ function preview(f) {
   viewer.index = viewer.items.indexOf(f);
   const dlg = $('#preview');
   dlg.onclose = () => {
-    dlg.replaceChildren(); // also stops playback
+    fill(dlg, ); // also stops playback
     viewer.img = null;
   };
   if (!dlg.open) dlg.showModal();
@@ -1505,7 +2090,7 @@ function showInViewer() {
       nav('next', 'chevron', 'Next', 1, viewer.index === count - 1),
     );
   }
-  dlg.replaceChildren(
+  fill(dlg, 
     h(
       'header',
       null,
@@ -1762,6 +2347,25 @@ const ACTIVE = ['queued', 'starting', 'uploading'];
 const recentUploads = []; // { acct, size, at }: sent to the server so it does not overfill an account
 let pumping = false;
 
+// Every file inside dropped folders, with the folder names leading to it.
+async function filesFromEntries(entries) {
+  const out = [];
+  const walk = async (entry, dirs) => {
+    if (entry.isFile) {
+      out.push({ file: await new Promise((res, rej) => entry.file(res, rej)), dirs });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child, [...dirs, entry.name]);
+      }
+    }
+  };
+  for (const entry of entries) await walk(entry, []);
+  return out;
+}
+
 function queueUploads(files) {
   files = [...files];
   if (!files.length) return;
@@ -1769,13 +2373,34 @@ function queueUploads(files) {
     report('upload-blocked', { reason: state.accounts ? 'no accounts' : 'accounts not loaded yet' });
     return toast(state.accounts ? 'Connect a Google account first' : 'Still loading your accounts. Try again in a moment.', 'error');
   }
-  const stack = state.stack.map((s) => ({ ...s }));
-  for (const file of files) {
-    state.uploads.push({ file, name: file.name, size: file.size, sent: 0, status: 'queued', stack, only: uploadTarget() });
+  const base = state.stack.map((s) => ({ ...s }));
+  for (const entry of files) {
+    const file = entry instanceof File ? entry : entry.file;
+    const dirs = entry instanceof File ? [] : entry.dirs;
+    const stack = dirs.length ? [...base, ...dirs.map((name) => ({ name, ids: null }))] : base;
+    const name = dirs.length ? [...dirs, file.name].join(' / ') : file.name;
+    state.uploads.push({ file, name, fileName: file.name, size: file.size, sent: 0, status: 'queued', stack, only: uploadTarget() });
   }
   state.uploadsCollapsed = false;
   renderUploads();
   pump();
+}
+
+let movedSomething = false;
+const isWithin = (inner, outer) => inner.length >= outer.length && outer.every((s, i) => s.name === inner[i].name);
+// Refreshes the open folder after an upload: straight away, but at most every 2 seconds
+// while many files are arriving (e.g. a folder upload).
+let reloadTimer = null;
+let lastReload = 0;
+function reloadSoon() {
+  const run = () => {
+    reloadTimer = null;
+    lastReload = Date.now();
+    if (!special() && !state.search && !state.selected.size) loadList();
+  };
+  const wait = 2000 - (Date.now() - lastReload);
+  if (wait <= 0) return run();
+  if (!reloadTimer) reloadTimer = setTimeout(run, wait);
 }
 
 async function pump() {
@@ -1783,11 +2408,14 @@ async function pump() {
   pumping = true;
   let next;
   while ((next = state.uploads.find((u) => u.status === 'queued'))) {
-    await runUpload(next);
+    await (next.transfer ? runTransfer(next) : next.cleanup ? runCleanup(next) : runUpload(next));
+    if (next.transfer && next.status === 'done') movedSomething = true;
     renderUploads();
-    if (next.status === 'done' && !state.search && samePath(next.stack, state.stack) && !state.selected.size) loadList();
+    if (next.status === 'done' && !next.transfer && !state.search && !special() && isWithin(next.stack, state.stack) && !state.selected.size) reloadSoon();
   }
   pumping = false;
+  if (movedSomething && !special()) loadList();
+  movedSomething = false;
   loadAccounts();
 }
 
@@ -1804,14 +2432,31 @@ async function runUpload(u) {
   u.cancelled = false;
   renderUploads();
   try {
-    const target = await api('/api/upload/target', {
-      name: u.name,
-      size: u.size,
-      force: !!u.force,
-      acct: u.only || undefined,
-      chain: chainOf(u.stack),
-      pending: pendingByAccount(),
-    });
+    let target;
+    try {
+      target = await api('/api/upload/target', {
+        name: u.fileName || u.name,
+        size: u.size,
+        force: !!u.force,
+        acct: u.only || undefined,
+        chain: chainOf(u.stack),
+        pending: pendingByAccount(),
+      });
+    } catch (e) {
+      if (e.status !== 507 || u.only) throw e;
+      // Only offer to split when the accounts together have room for it.
+      const together = (state.accounts || [])
+        .filter((a) => !a.error && !a.noUpload)
+        .reduce((sum, a) => sum + (a.limit == null ? Infinity : a.room ?? 0), 0);
+      if (together < u.size) throw e;
+      const ok = await confirmBox({
+        title: 'Split this file across accounts?',
+        message: `“${u.fileName || u.name}” (${fmtBytes(u.size)}) is bigger than the free space of any single account. DrivePool can store it in pieces across several accounts. It still shows and downloads as one file.`,
+        action: 'Split and upload',
+      });
+      if (!ok) throw e;
+      return await runSplit(u);
+    }
     if (u.cancelled) throw new Error('Cancelled');
     if (target.duplicate) {
       u.status = 'skipped';
@@ -1824,7 +2469,7 @@ async function runUpload(u) {
     Object.assign(u, { acct: target.acct, email: target.email, token: target.token, status: 'uploading' });
     renderUploads();
 
-    const meta = { name: u.name };
+    const meta = { name: u.fileName || u.name };
     if (target.folderId !== 'root') meta.parents = [target.folderId];
     const init = await fetch(`${target.uploadBase}/upload/drive/v3/files?uploadType=resumable&fields=id`, {
       method: 'POST',
@@ -1850,6 +2495,62 @@ async function runUpload(u) {
     u.error = e.message === 'Failed to fetch' ? 'Connection lost' : e.message;
   }
   u.xhr = null;
+}
+
+// Uploads one file as pieces in several accounts, then registers it as a single split file.
+async function runSplit(u) {
+  const whole = u.file;
+  const fullSize = u.size;
+  const plan = await api('/api/split/plan', { name: u.fileName || u.name, size: fullSize, chain: chainOf(u.stack), mimeType: whole.type || '' });
+  const done = [];
+  Object.assign(u, { splitTotal: fullSize, splitCount: plan.parts.length, status: 'uploading' });
+  try {
+    for (const part of plan.parts) {
+      if (u.cancelled) throw new Error('Cancelled');
+      const target = await api('/api/split/part-target', { id: plan.id, index: part.index });
+      Object.assign(u, {
+        file: whole.slice(part.offset, part.offset + part.size),
+        size: part.size,
+        sent: 0,
+        splitBase: part.offset,
+        splitIndex: part.index + 1,
+        acct: target.acct,
+        email: target.email,
+        token: target.token,
+      });
+      renderUploads();
+      const init = await fetch(`${target.uploadBase}/upload/drive/v3/files?uploadType=resumable&fields=id`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${u.token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': 'application/octet-stream',
+          'X-Upload-Content-Length': String(part.size),
+        },
+        body: JSON.stringify({ name: target.name, parents: [target.folderId] }),
+      });
+      if (!init.ok) throw new Error(googleMessage(await init.text()) || `Google refused piece ${part.index + 1} (${init.status})`);
+      const id = await sendFile(u, init.headers.get('Location'));
+      if (!id) throw new Error(`Google did not confirm piece ${part.index + 1}`);
+      done.push({ acct: target.acct, id });
+      recentUploads.push({ acct: target.acct, size: part.size, at: Date.now() });
+    }
+    const r = await api('/api/split/commit', { id: plan.id, partIds: done.map((d) => d.id) });
+    Object.assign(u, { file: whole, size: fullSize, splitBase: 0, sent: fullSize, status: 'done', email: `${plural(r.accounts, 'account')} (split)` });
+  } catch (e) {
+    // remove pieces already uploaded so they don't waste space
+    api('/api/split/abort', { id: plan.id, parts: done }).catch(() => {});
+    Object.assign(u, { file: whole, size: fullSize, splitBase: 0, splitTotal: 0 });
+    throw e;
+  }
+}
+
+function driveId(text) {
+  try {
+    return JSON.parse(text).id || null;
+  } catch {
+    return null;
+  }
 }
 
 function googleMessage(text) {
@@ -1891,7 +2592,7 @@ async function sendFile(u, session) {
   if (size === 0) {
     const r = await put(u, session, new Blob([]), null);
     if (r.status >= 300) throw new Error(googleMessage(r.text) || `Upload failed (${r.status})`);
-    return;
+    return driveId(r.text);
   }
   let offset = 0;
   let failures = 0;
@@ -1904,7 +2605,7 @@ async function sendFile(u, session) {
       if (u.cancelled) throw e;
       r = { status: 0 };
     }
-    if (r.status === 200 || r.status === 201) return;
+    if (r.status === 200 || r.status === 201) return driveId(r.text);
     if (r.status === 308) {
       failures = 0;
       offset = storedUpTo(r.range, end);
@@ -1922,7 +2623,7 @@ async function sendFile(u, session) {
     if (u.cancelled) throw new Error('Cancelled');
     try {
       const s = await put(u, session, null, `bytes */${size}`, offset);
-      if (s.status === 200 || s.status === 201) return;
+      if (s.status === 200 || s.status === 201) return driveId(s.text);
       if (s.status === 308) offset = storedUpTo(s.range, 0);
     } catch (e) {
       if (u.cancelled) throw e;
@@ -1940,13 +2641,28 @@ function cancelUpload(u) {
 }
 
 function uploadStatus(u) {
+  if (u.transfer || u.cleanup) {
+    switch (u.status) {
+      case 'queued':
+        return u.cleanup ? 'Will remove the empty folder after moving' : 'Waiting to move';
+      case 'starting':
+      case 'uploading':
+        return u.cleanup ? 'Removing…' : `Moving to ${u.toLabel}…`;
+      case 'done':
+        return u.cleanup ? u.note : `Moved to ${u.email}`;
+      default:
+        return u.error || 'Failed';
+    }
+  }
   switch (u.status) {
     case 'queued':
       return 'Waiting';
     case 'starting':
       return 'Choosing an account…';
     case 'uploading':
-      return `${fmtBytes(u.sent)} of ${fmtBytes(u.size)} · ${u.email}`;
+      return u.splitTotal
+        ? `${fmtBytes((u.splitBase || 0) + u.sent)} of ${fmtBytes(u.splitTotal)} · piece ${u.splitIndex} of ${u.splitCount} → ${u.email}`
+        : `${fmtBytes(u.sent)} of ${fmtBytes(u.size)} · ${u.email}`;
     case 'done':
       return `Saved to ${u.email}`;
     case 'cancelled':
@@ -1960,7 +2676,8 @@ function uploadStatus(u) {
 
 function updateProgress(u) {
   if (!u.els) return;
-  u.els.fill.style.width = `${u.size ? (u.sent / u.size) * 100 : 100}%`;
+  const total = u.splitTotal || u.size;
+  u.els.fill.style.width = `${total ? (((u.splitBase || 0) + u.sent) / total) * 100 : 100}%`;
   u.els.status.textContent = uploadStatus(u);
 }
 
@@ -1973,13 +2690,17 @@ function renderUploads() {
   const done = ups.filter((u) => u.status === 'done').length;
   const failed = ups.filter((u) => u.status === 'error').length;
   const skipped = ups.filter((u) => u.status === 'skipped').length;
+  const moving = ups.some((u) => u.transfer && ACTIVE.includes(u.status));
   const title = active
-    ? `Uploading ${plural(active, 'file')}`
+    ? moving
+      ? `Moving ${plural(active, 'item')}`
+      : `Uploading ${plural(active, 'file')}`
     : [done && `${done} uploaded`, skipped && `${skipped} already there`, failed && `${failed} failed`].filter(Boolean).join(', ') ||
       'Uploads';
 
   const rows = ups.map((u) => {
-    const bar = meter(u.size ? u.sent / u.size : u.status === 'done' ? 1 : 0);
+    const total = u.splitTotal || u.size;
+    const bar = meter(total ? ((u.splitBase || 0) + u.sent) / total : u.status === 'done' ? 1 : 0);
     const status = h('div', { class: `small ${u.status === 'error' ? 'acct-error' : 'muted'}` }, uploadStatus(u));
     u.els = { fill: bar.firstChild, status };
     return h(
@@ -2003,7 +2724,7 @@ function renderUploads() {
     );
   });
 
-  box.replaceChildren(
+  fill(box, 
     h(
       'header',
       null,
@@ -2328,6 +3049,13 @@ function wire() {
     queueUploads(files);
   };
   $('#file-input').addEventListener('change', onPicked);
+  $('#folder-input').addEventListener('change', (e) => {
+    const picked = [...(e.target.files || [])];
+    e.target.value = '';
+    if (!picked.length) return;
+    // webkitRelativePath is "Folder/sub/file.ext"
+    queueUploads(picked.map((file) => ({ file, dirs: (file.webkitRelativePath || file.name).split('/').slice(0, -1) })));
+  });
   $('#file-input').addEventListener('input', onPicked);
 
   // Drag and drop anywhere on the page.
@@ -2353,11 +3081,18 @@ function wire() {
     depth = 0;
     drop.hidden = true;
     if ($('#shell').hidden) return;
-    const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.());
-    const files = [...e.dataTransfer.files].filter((_, i) => !entries[i]?.isDirectory);
-    if (files.length < e.dataTransfer.files.length) toast('Folders cannot be dropped. Open the folder and drop its files instead.', 'error');
-    if (state.search || state.gphotos) return toast('Go back to a folder first, then drop files into it', 'error');
-    queueUploads(files);
+    // Entries must be read now; the browser forgets them once this event is over.
+    const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+    const plain = [...e.dataTransfer.files];
+    if (state.search || special()) return toast('Go back to a folder first, then drop files into it', 'error');
+    if (!entries.some((x) => x.isDirectory)) return queueUploads(plain);
+    filesFromEntries(entries)
+      .then((list) => {
+        if (!list.length) return toast('That folder is empty', 'error');
+        toast(`Uploading ${plural(list.length, 'file')} with their folders`);
+        queueUploads(list);
+      })
+      .catch(() => toast('Could not read that folder', 'error'));
   });
 
   // Desktop file-manager behaviour: keyboard shortcuts, click on empty space, Ctrl+wheel to resize thumbnails.

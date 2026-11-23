@@ -90,11 +90,23 @@ To see one account on its own, click it in the storage panel (or choose **Show o
 
 To choose where new files go, use the **To: Automatic** button next to Upload. **Automatic** picks the account with the most free space; choosing an account sends every new upload, drag-and-drop and new folder there until you change it back. The choice is remembered on each device.
 
+To hide an account's files, open its menu and choose **Hide from file list**. Its files and folders then stay out of All files, search, Trash and Duplicates, and new uploads skip it; its storage still counts in the total. Click the account in the storage panel to see its files on their own. **Show in file list** brings them back. Nothing in the Google account itself changes.
+
 To keep an account out of new uploads (for example one you want to keep free for Gmail), open its menu and choose **Stop uploads to this account**. Its files stay visible and usable; new files and folders just go to the other accounts. **Allow uploads to this account** turns it back on.
 
 On a phone, tap to open. Tick a box (or long-press on Android) to start selecting; after that, taps add to the selection.
 
 In the photo viewer: scroll or pinch to zoom, drag to move around, double-click to zoom in and back out, and use the arrows (or swipe) for the next and previous picture.
+
+## Tools
+
+- **Almost-full warnings.** An account over 90% full gets a warning, because a full account stops receiving Gmail. At 95% DrivePool stops putting new uploads there.
+- **Trash** (storage panel). Everything you deleted, from every account. Restore it, delete it for good, or empty all trashes at once.
+- **Share link** (file or folder menu). A link anyone can open without signing in, to download the file or the files in the folder. Choose 1, 7 or 30 days, or no expiry. **Shared links** in the storage panel lists them and removes them.
+- **Move to another account** (file or folder menu, or for a selection). Each file is copied inside Google, checked, and then deleted from the old account so its space is freed. Google Docs/Sheets/Slides cannot be moved this way (they use no space).
+- **Upload a folder.** Drag a folder in, or choose **Upload → Folder** on a computer. Subfolders are kept.
+- **Very large files.** If a file is bigger than any single account's free space, DrivePool offers to split it into pieces across accounts. It still shows, plays and downloads as one file. Pieces live in a hidden `.drivepool-parts` folder in each account; do not delete that folder in Google Drive.
+- **Duplicates** (storage panel). Finds files that are byte-for-byte identical across all accounts, shows how much space they waste, and deletes extra copies (to the trash).
 
 ## Face ID lock
 

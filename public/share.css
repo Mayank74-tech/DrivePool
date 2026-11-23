@@ -1,0 +1,141 @@
+/* Public download page for share links. */
+:root {
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --text: #14171c;
+  --muted: #5b6676;
+  --border: #e1e4ea;
+  --grad: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%);
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1014;
+    --surface: #171a20;
+    --text: #e9ebef;
+    --muted: #9aa4b2;
+    --border: #2a2f39;
+    --grad: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background:
+    radial-gradient(55% 45% at 12% 8%, rgba(37, 99, 235, 0.18), transparent 70%),
+    radial-gradient(50% 45% at 92% 92%, rgba(124, 58, 237, 0.16), transparent 70%),
+    var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.share {
+  width: min(520px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 28px 24px;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--surface);
+  box-shadow: 0 30px 80px -32px rgba(16, 24, 40, 0.4);
+  text-align: center;
+}
+
+.share-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.share-brand img {
+  border-radius: 8px;
+}
+
+h1 {
+  margin: 4px 0 0;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+p {
+  margin: 0;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 13px;
+}
+
+.share-preview {
+  max-width: 100%;
+  max-height: 50vh;
+  margin: 0 auto;
+  border-radius: 14px;
+}
+
+.share-btn {
+  display: block;
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: var(--grad);
+  color: #fff;
+  font-weight: 700;
+  font-size: 16px;
+  text-decoration: none;
+}
+
+.share-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.share-list li + li {
+  border-top: 1px solid var(--border);
+}
+
+.share-list a {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 12px 14px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.share-list a:hover {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.share-list .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.share-list .muted {
+  flex: none;
+}

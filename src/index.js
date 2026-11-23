@@ -13,6 +13,10 @@ import {
 } from '@simplewebauthn/server';
 
 const FOLDER = 'application/vnd.google-apps.folder';
+// Uploads stop when an account reaches 95% full, so there is always room left for its email.
+const GMAIL_RESERVE = 0.05;
+// Pieces of split files live in this folder at the top of each account; DrivePool hides it.
+const PARTS_FOLDER = '.drivepool-parts';
 // On devices set up with Face ID (or another passkey), DrivePool locks after this long unused.
 // LOCK_AFTER_SECONDS can override it (used by tests).
 const lockAfterMs = (env) => (Number(env.LOCK_AFTER_SECONDS) || 300) * 1000;
@@ -42,6 +46,14 @@ class HttpError extends Error {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith('/s/')) {
+      try {
+        return await shareRoute(req, env, url);
+      } catch (e) {
+        if (!(e instanceof HttpError)) console.error(e);
+        return sharePage('Link unavailable', `<p class="muted">${esc(e instanceof HttpError ? e.message : 'Something went wrong. Try again later.')}</p>`, e.status || 500);
+      }
+    }
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
     const ctx = {};
     try {
@@ -72,6 +84,17 @@ const POST_ROUTES = {
   '/accounts/remove': removeAccount,
   '/accounts/empty-trash': emptyTrash,
   '/accounts/uploads': setUploads,
+  '/accounts/hide': setHidden,
+  '/restore': restore,
+  '/delete-forever': deleteForever,
+  '/shares/create': shareCreate,
+  '/transfer': transfer,
+  '/split/plan': splitPlan,
+  '/split/part-target': splitPartTarget,
+  '/split/commit': splitCommit,
+  '/split/abort': splitAbort,
+  '/transfer/list': transferList,
+  '/shares/remove': shareRemove,
   '/photos/session': photosSession,
   '/photos/poll': photosPoll,
   '/client-log': clientLog,
@@ -132,9 +155,14 @@ async function route(req, env, url, ctx) {
   }
   if (isGet) {
     if (path === '/accounts') return json(await accountsOverview(env));
-    if (path === '/search') return json(await search(env, url.searchParams.get('q') || ''));
+    if (path === '/search') return json(await search(env, url.searchParams.get('q') || '', url.searchParams.get('include')));
+    if (path === '/trash') return json(await trashList(env, url.searchParams.get('include')));
+    if (path === '/duplicates') return json(await duplicates(env));
+    if (path === '/shares') return json({ shares: await loadShares(env, true) });
     if (path === '/oauth/start') return oauthStart(env, url);
     if (path === '/oauth/callback') return oauthCallback(env, url);
+    const sp = path.match(/^\/split\/([^/]+)$/);
+    if (sp) return splitDownload(req, env, url, checkId(sp[1]));
     const g = path.match(/^\/gp\/([^/]+)$/);
     if (g) return gphoto(req, env, url, await getAccount(env, g[1]));
     const m = path.match(/^\/(dl|thumb)\/([^/]+)\/([^/]+)$/);
@@ -377,6 +405,12 @@ async function passkeyRemove(env, body) {
 
 // ---------------------------------------------------------------- accounts and tokens
 
+// Accounts whose files appear in file views. Hidden accounts are left out, unless one is
+// asked for explicitly (when the user opens that account on its own).
+async function visibleAccounts(env, include = null) {
+  return (await loadAccounts(env)).filter((a) => !a.hidden || a.id === include);
+}
+
 async function loadAccounts(env) {
   return (await env.KV.get('accounts', 'json')) || [];
 }
@@ -462,6 +496,8 @@ async function quota(env, acct) {
     drive: Number(q.usageInDrive || 0),
     trash: Number(q.usageInDriveTrash || 0),
     free: limit == null ? null : Math.max(0, limit - usage),
+    // Space new uploads may use: the last 5% is kept free so the account's Gmail keeps receiving mail.
+    room: limit == null ? null : Math.max(0, Math.floor(limit * (1 - GMAIL_RESERVE)) - usage),
   };
 }
 
@@ -469,7 +505,7 @@ async function accountsWithQuota(env) {
   const accounts = await loadAccounts(env);
   return Promise.all(
     accounts.map(async (acct) => {
-      const info = { id: acct.id, email: acct.email, name: acct.name, photos: !!acct.photos, noUpload: !!acct.noUpload };
+      const info = { id: acct.id, email: acct.email, name: acct.name, photos: !!acct.photos, noUpload: !!acct.noUpload, hidden: !!acct.hidden };
       try {
         Object.assign(info, await quota(env, acct));
       } catch (e) {
@@ -499,7 +535,7 @@ function fmtBytes(n) {
 // `pending` is bytes the client has just uploaded per account, because Google's
 // reported quota can lag behind for a few minutes.
 // `only` limits the choice to one account (when the user is viewing just that account).
-async function pickAccount(env, size, pending = {}, only = null) {
+async function pickAccount(env, size, pending = {}, only = null, exclude = null) {
   let all = await accountsWithQuota(env);
   if (!all.length) throw new HttpError(409, 'Connect a Google account first');
   if (only) {
@@ -510,13 +546,13 @@ async function pickAccount(env, size, pending = {}, only = null) {
     }
   }
   // Accounts with uploads turned off are never chosen for new files or folders.
-  all = all.filter((x) => !x.acct.noUpload);
-  if (!all.length) throw new HttpError(409, 'Uploads are turned off for every account. Turn them on for at least one account in the storage panel.');
+  all = all.filter((x) => !x.acct.noUpload && x.info.id !== exclude && (!x.acct.hidden || x.info.id === only));
+  if (!all.length) throw new HttpError(409, 'No account can take new uploads: each one has uploads turned off or is hidden. Change this for at least one account in the storage panel.');
   let best = null;
   let bestFree = -1;
   for (const x of all) {
     if (x.info.error) continue;
-    const free = x.info.free == null ? Infinity : x.info.free - (Number(pending[x.info.id]) || 0);
+    const free = x.info.room == null ? Infinity : x.info.room - (Number(pending[x.info.id]) || 0);
     if (free > bestFree) {
       best = x;
       bestFree = free;
@@ -527,8 +563,8 @@ async function pickAccount(env, size, pending = {}, only = null) {
     throw new HttpError(
       507,
       only
-        ? `Not enough room: this file is ${fmtBytes(size)}, and ${best.info.email} has ${fmtBytes(Math.max(0, bestFree))} free. Choose "Show all accounts" to let DrivePool use another account.`
-        : `Not enough room: this file is ${fmtBytes(size)}, and the emptiest account (${best.info.email}) has ${fmtBytes(Math.max(0, bestFree))} free. A file has to fit inside one account.`,
+        ? `Not enough room: this file is ${fmtBytes(size)}, and ${best.info.email} has ${fmtBytes(Math.max(0, bestFree))} available for uploads (the last 5% is kept free for its Gmail). Choose another account.`
+        : `Not enough room: this file is ${fmtBytes(size)}, and the emptiest account (${best.info.email}) has ${fmtBytes(Math.max(0, bestFree))} available for uploads (the last 5% of each account is kept free for its Gmail).`,
     );
   }
   return best.acct;
@@ -557,6 +593,17 @@ async function setUploads(env, body) {
   else acct.noUpload = true;
   await env.KV.put('accounts', JSON.stringify(accounts));
   return { ok: true, noUpload: !!acct.noUpload };
+}
+
+// Hides an account's files from file views (or shows them again). Nothing in the account changes.
+async function setHidden(env, body) {
+  const accounts = await loadAccounts(env);
+  const acct = accounts.find((a) => a.id === body.id);
+  if (!acct) throw new HttpError(404, 'That account is not connected');
+  if (body.hidden) acct.hidden = true;
+  else delete acct.hidden;
+  await env.KV.put('accounts', JSON.stringify(accounts));
+  return { ok: true, hidden: !!acct.hidden };
 }
 
 async function emptyTrash(env, body) {
@@ -721,7 +768,7 @@ async function listChildren(env, acct, parent) {
     });
     if (pageToken) params.set('pageToken', pageToken);
     const res = await gjson(env, acct, `/drive/v3/files?${params}`);
-    files.push(...(res.files || []));
+    files.push(...(res.files || []).filter((x) => !(x.name === PARTS_FOLDER && x.mimeType === FOLDER)));
     pageToken = res.nextPageToken;
     if (!pageToken) return { files, truncated: false };
   }
@@ -745,7 +792,7 @@ const accountError = (acct, e) => ({ acct: acct.id, email: acct.email, error: e.
 // single entry that remembers its id in each account.
 async function list(env, body) {
   const chain = cleanChain(body.chain);
-  const accounts = await loadAccounts(env);
+  const accounts = await visibleAccounts(env, typeof body.include === 'string' ? body.include : null);
   const ids = {};
   const errors = [];
   const perAccount = [];
@@ -786,13 +833,15 @@ async function list(env, body) {
       if (f.modifiedTime > merged.modifiedTime) merged.modifiedTime = f.modifiedTime;
     }
   });
+  const here = chain.map((c) => c.name).join('/');
+  for (const m of await loadSplits(env)) if (m.path.join('/') === here) files.push(splitOut(m));
   return { ids, folders: [...folders.values()], files, errors, truncated };
 }
 
-async function search(env, q) {
+async function search(env, q, include = null) {
   q = q.trim().slice(0, 100);
   if (!q) return { folders: [], files: [], errors: [] };
-  const accounts = await loadAccounts(env);
+  const accounts = await visibleAccounts(env, include);
   const errors = [];
   const files = [];
   await Promise.all(
@@ -812,6 +861,8 @@ async function search(env, q) {
       }
     }),
   );
+  const needle = q.toLowerCase();
+  for (const m of await loadSplits(env)) if (m.name.toLowerCase().includes(needle)) files.push(splitOut(m));
   return { folders: [], files, errors };
 }
 
@@ -829,11 +880,15 @@ async function mkdir(env, body) {
 // ---------------------------------------------------------------- changing items
 
 // items: [{ acct, id }]. A merged folder is sent as one item per account.
-async function forEachItem(env, items, fn) {
+async function forEachItem(env, items, fn, onSplit) {
   if (!Array.isArray(items) || !items.length || items.length > 20) throw new HttpError(400, 'Send between 1 and 20 items');
   const accounts = await loadAccounts(env);
   const results = await Promise.allSettled(
     items.map(async (item) => {
+      if (item?.acct === 'split') {
+        if (!onSplit) throw new HttpError(400, 'That cannot be done with a split file');
+        return onSplit(checkId(item.id));
+      }
       const acct = accounts.find((a) => a.id === item?.acct);
       if (!acct) throw new HttpError(404, 'That account is not connected');
       return fn(acct, checkId(item.id));
@@ -846,15 +901,411 @@ async function forEachItem(env, items, fn) {
 
 function rename(env, body) {
   const name = checkName(body.name);
-  return forEachItem(env, body.items, (acct, id) =>
-    gjson(env, acct, `/drive/v3/files/${id}?fields=id`, { method: 'PATCH', json: { name } }),
+  return forEachItem(
+    env,
+    body.items,
+    (acct, id) => gjson(env, acct, `/drive/v3/files/${id}?fields=id`, { method: 'PATCH', json: { name } }),
+    (id) => updateSplit(env, id, (m) => (m.name = name)),
   );
 }
 
 function trash(env, body) {
-  return forEachItem(env, body.items, (acct, id) =>
-    gjson(env, acct, `/drive/v3/files/${id}?fields=id`, { method: 'PATCH', json: { trashed: true } }),
+  return forEachItem(
+    env,
+    body.items,
+    (acct, id) => gjson(env, acct, `/drive/v3/files/${id}?fields=id`, { method: 'PATCH', json: { trashed: true } }),
+    (id) => deleteSplit(env, id), // split files are deleted at once (their pieces would be confusing in the trash)
   );
+}
+
+// ---------------------------------------------------------------- duplicates
+
+// Files that are byte-for-byte the same (same MD5 checksum and size, as reported by Google),
+// across all accounts. Google Docs/Sheets have no checksum and use no space, so they are skipped.
+async function duplicates(env) {
+  const accounts = await visibleAccounts(env);
+  // Cloudflare's free plan allows about 50 Google requests per call; share them out.
+  const pagesEach = Math.max(1, Math.floor(40 / Math.max(1, accounts.length)));
+  const groups = new Map();
+  const errors = [];
+  let truncated = false;
+  await Promise.all(
+    accounts.map(async (acct) => {
+      try {
+        const folderNames = new Map();
+        const files = [];
+        let pageToken;
+        let page = 0;
+        for (; page < pagesEach; page++) {
+          const params = new URLSearchParams({
+            q: "'me' in owners and trashed = false",
+            fields: 'nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime,parents,thumbnailLink)',
+            pageSize: '1000',
+            spaces: 'drive',
+          });
+          if (pageToken) params.set('pageToken', pageToken);
+          const res = await gjson(env, acct, `/drive/v3/files?${params}`);
+          for (const x of res.files || []) {
+            if (x.mimeType === FOLDER) folderNames.set(x.id, x.name);
+            else if (x.md5Checksum && Number(x.size) > 0) files.push(x);
+          }
+          pageToken = res.nextPageToken;
+          if (!pageToken) break;
+        }
+        if (pageToken) truncated = true;
+        for (const x of files) {
+          const parent = (x.parents || [])[0];
+          if (folderNames.get(parent) === PARTS_FOLDER) continue; // pieces of split files
+          const key = `${x.md5Checksum}:${x.size}`;
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push({
+            ...fileOut(acct, x),
+            folder: folderNames.get(parent) || 'My Drive',
+          });
+        }
+      } catch (e) {
+        if (!(e instanceof HttpError)) throw e;
+        errors.push(accountError(acct, e));
+      }
+    }),
+  );
+  const list = [...groups.values()]
+    .filter((g) => g.length > 1)
+    .map((files) => {
+      files.sort((a, b) => (a.modifiedTime || '').localeCompare(b.modifiedTime || ''));
+      return { size: files[0].size, files, wasted: files[0].size * (files.length - 1) };
+    })
+    .sort((a, b) => b.wasted - a.wasted)
+    .slice(0, 300);
+  return { groups: list, wasted: list.reduce((sum, g) => sum + g.wasted, 0), errors, truncated };
+}
+
+// ---------------------------------------------------------------- split files
+
+// A file too big for any one account is stored as pieces in several accounts. A manifest in KV
+// ({ id, name, size, mimeType, path, parts: [{ acct, id, size }], modifiedTime }) ties them together,
+// and DrivePool shows it as a single file in the folder named by `path`.
+
+async function loadSplits(env) {
+  return (await env.KV.get('splits', 'json')) || [];
+}
+
+const splitOut = (m) => ({
+  acct: 'split',
+  id: m.id,
+  name: m.name,
+  mimeType: m.mimeType,
+  size: m.size,
+  modifiedTime: m.modifiedTime,
+  thumb: false,
+  link: null,
+  split: true,
+  splitAccts: [...new Set(m.parts.map((p) => p.acct))],
+});
+
+async function updateSplit(env, id, change) {
+  const all = await loadSplits(env);
+  const m = all.find((x) => x.id === id);
+  if (!m) throw new HttpError(404, 'That split file no longer exists');
+  change(m);
+  await env.KV.put('splits', JSON.stringify(all));
+}
+
+async function deleteSplit(env, id) {
+  const all = await loadSplits(env);
+  const m = all.find((x) => x.id === id);
+  if (!m) throw new HttpError(404, 'That split file no longer exists');
+  const accounts = await loadAccounts(env);
+  for (const p of m.parts) {
+    const acct = accounts.find((a) => a.id === p.acct);
+    if (acct) await gjson(env, acct, `/drive/v3/files/${p.id}`, { method: 'DELETE' }).catch(() => {});
+  }
+  await env.KV.put('splits', JSON.stringify(all.filter((x) => x.id !== id)));
+}
+
+// Decides how many bytes go to which account, biggest room first.
+async function splitPlan(env, body) {
+  const size = Number(body.size);
+  if (!Number.isFinite(size) || size <= 0) throw new HttpError(400, 'Bad file size');
+  const name = checkName(body.name);
+  const chain = cleanChain(body.chain);
+  const usable = (await accountsWithQuota(env))
+    .filter((x) => !x.info.error && !x.acct.noUpload)
+    .map((x) => ({ acct: x.acct, room: x.info.room == null ? Number.MAX_SAFE_INTEGER : x.info.room }))
+    .filter((x) => x.room > 0)
+    .sort((a, b) => b.room - a.room);
+  const total = usable.reduce((sum, x) => sum + x.room, 0);
+  if (total < size) {
+    throw new HttpError(507, `Not enough room even when split: the file is ${fmtBytes(size)}, and all accounts together have ${fmtBytes(total)} available for uploads.`);
+  }
+  const parts = [];
+  let offset = 0;
+  for (const x of usable) {
+    if (offset >= size) break;
+    const take = Math.min(x.room, size - offset);
+    parts.push({ index: parts.length, acct: x.acct.id, email: x.acct.email, offset, size: take });
+    offset += take;
+  }
+  const id = b64url(crypto.getRandomValues(new Uint8Array(12)));
+  const plan = { id, name, size, mimeType: String(body.mimeType || 'application/octet-stream').slice(0, 100), path: chain.map((c) => c.name), parts };
+  await env.KV.put(`splitplan:${id}`, JSON.stringify(plan), { expirationTtl: 2 * 86400 });
+  return plan;
+}
+
+async function loadPlan(env, id) {
+  const plan = await env.KV.get(`splitplan:${checkId(String(id || ''))}`, 'json');
+  if (!plan) throw new HttpError(404, 'This split upload expired. Start the upload again.');
+  return plan;
+}
+
+async function splitPartTarget(env, body) {
+  const plan = await loadPlan(env, body.id);
+  const part = plan.parts[Number(body.index)];
+  if (!part) throw new HttpError(400, 'Bad piece number');
+  const acct = await getAccount(env, part.acct);
+  const ids = await resolveChain(env, acct, [{ name: PARTS_FOLDER, ids: {} }], true);
+  return {
+    acct: acct.id,
+    email: acct.email,
+    folderId: leafOf(ids),
+    name: `${plan.id}.part${part.index + 1}`,
+    token: await accessToken(env, acct, UPLOAD_TOKEN_MIN_MS),
+    uploadBase: endpoints(env).api,
+  };
+}
+
+async function splitCommit(env, body) {
+  const plan = await loadPlan(env, body.id);
+  const ids = Array.isArray(body.partIds) ? body.partIds : [];
+  if (ids.length !== plan.parts.length) throw new HttpError(400, 'Some pieces are missing');
+  const accounts = await loadAccounts(env);
+  const parts = [];
+  for (const [i, part] of plan.parts.entries()) {
+    const acct = accounts.find((a) => a.id === part.acct);
+    if (!acct) throw new HttpError(404, 'An account used by this file was disconnected');
+    const meta = await gjson(env, acct, `/drive/v3/files/${checkId(ids[i])}?fields=id,size`);
+    if (Number(meta.size) !== part.size) throw new HttpError(502, `Piece ${i + 1} did not arrive complete. Try the upload again.`);
+    parts.push({ acct: part.acct, id: meta.id, size: part.size });
+  }
+  const all = await loadSplits(env);
+  all.push({ id: plan.id, name: plan.name, size: plan.size, mimeType: plan.mimeType, path: plan.path, parts, modifiedTime: new Date().toISOString() });
+  await env.KV.put('splits', JSON.stringify(all));
+  await env.KV.delete(`splitplan:${plan.id}`);
+  return { ok: true, accounts: [...new Set(parts.map((p) => p.acct))].length };
+}
+
+// Removes pieces of an upload that was cancelled or failed, so they do not waste space.
+async function splitAbort(env, body) {
+  const plan = await loadPlan(env, body.id).catch(() => null);
+  const accounts = await loadAccounts(env);
+  for (const p of Array.isArray(body.parts) ? body.parts : []) {
+    const acct = accounts.find((a) => a.id === p?.acct);
+    if (acct && ID_RE.test(String(p.id))) await gjson(env, acct, `/drive/v3/files/${p.id}`, { method: 'DELETE' }).catch(() => {});
+  }
+  if (plan) await env.KV.delete(`splitplan:${plan.id}`);
+  return { ok: true };
+}
+
+// Streams the pieces one after another as one file. Supports a single byte range (for video seeking).
+async function splitDownload(req, env, url, id) {
+  const m = (await loadSplits(env)).find((x) => x.id === id);
+  if (!m) throw new HttpError(404, 'That split file no longer exists');
+  const accounts = await loadAccounts(env);
+  let start = 0;
+  let end = m.size - 1;
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.get('Range') || '');
+  if (range && (range[1] || range[2])) {
+    if (range[1]) {
+      start = Number(range[1]);
+      if (range[2]) end = Math.min(Number(range[2]), m.size - 1);
+    } else {
+      start = Math.max(0, m.size - Number(range[2]));
+    }
+    if (start > end || start >= m.size) {
+      return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${m.size}` } });
+    }
+  }
+  const segments = [];
+  let offset = 0;
+  for (const p of m.parts) {
+    const from = Math.max(start, offset);
+    const to = Math.min(end, offset + p.size - 1);
+    if (from <= to) segments.push({ p, from: from - offset, to: to - offset });
+    offset += p.size;
+  }
+  const { readable, writable } = new TransformStream();
+  (async () => {
+    try {
+      for (const seg of segments) {
+        const acct = accounts.find((a) => a.id === seg.p.acct);
+        if (!acct) throw new Error('account missing');
+        const res = await gfetch(env, acct, `/drive/v3/files/${seg.p.id}?alt=media`, { headers: { Range: `bytes=${seg.from}-${seg.to}` } });
+        if (!res.ok) throw new Error(`piece ${seg.p.id}: ${res.status}`);
+        await res.body.pipeTo(writable, { preventClose: true });
+      }
+      await writable.close();
+    } catch (e) {
+      console.error('split download', e);
+      await writable.abort(e).catch(() => {});
+    }
+  })();
+  const fake = new Response(readable, {
+    status: range ? 206 : 200,
+    headers: {
+      'Content-Type': m.mimeType,
+      'Content-Length': String(end - start + 1),
+      ...(range ? { 'Content-Range': `bytes ${start}-${end}/${m.size}` } : {}),
+    },
+  });
+  return streamOut(fake, url.searchParams.has('inline'), m.name);
+}
+
+// ---------------------------------------------------------------- moving files between accounts
+
+// Google cannot move a file to another account, so it is copied (streamed inside Google's and
+// Cloudflare's networks, not through the user's device), checked, and only then is the original
+// deleted for good so its space is really freed.
+async function transfer(env, body) {
+  const from = await getAccount(env, body.acct);
+  const id = checkId(body.id);
+  const chain = cleanChain(body.chain);
+  const meta = await gjson(env, from, `/drive/v3/files/${id}?fields=id,name,mimeType,size,md5Checksum,modifiedTime,trashed`);
+  if (meta.trashed) throw new HttpError(400, `${meta.name} is in the trash`);
+  if (meta.mimeType === FOLDER) throw new HttpError(400, 'Folders are moved file by file');
+  if (meta.mimeType.startsWith('application/vnd.google-apps.')) {
+    throw new HttpError(400, `${meta.name} is a Google Docs/Sheets/Slides file. These cannot be moved between accounts, and they use no storage space.`);
+  }
+  const size = Number(meta.size || 0);
+  let to;
+  if (body.to) {
+    to = await getAccount(env, body.to);
+    if (to.noUpload) throw new HttpError(403, `Uploads to ${to.email} are turned off`);
+    const q = await quota(env, to);
+    if (q.room != null && q.room < size) {
+      throw new HttpError(507, `${to.email} does not have room for ${meta.name} (${fmtBytes(size)}; it has ${fmtBytes(q.room)} available, keeping 5% free for its Gmail)`);
+    }
+  } else {
+    to = await pickAccount(env, size, {}, null, from.id);
+  }
+  if (to.id === from.id) throw new HttpError(400, `${meta.name} is already in ${to.email}`);
+
+  const parent = leafOf(await resolveChain(env, to, chain, true));
+  // If an identical copy is already there (e.g. an earlier attempt), use it instead of copying again.
+  const same = await gjson(env, to, `/drive/v3/files?${new URLSearchParams({
+    q: `name = ${quote(meta.name)} and ${quote(parent)} in parents and trashed = false`,
+    fields: 'files(id,size,md5Checksum)',
+  })}`);
+  let copy = (same.files || []).find(
+    (f) => Number(f.size || 0) === size && (!meta.md5Checksum || !f.md5Checksum || f.md5Checksum === meta.md5Checksum),
+  );
+  if (!copy) {
+    const fileMeta = { name: meta.name, modifiedTime: meta.modifiedTime };
+    if (parent !== 'root') fileMeta.parents = [parent];
+    const init = await gfetch(env, to, '/upload/drive/v3/files?uploadType=resumable&fields=id,size,md5Checksum', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': meta.mimeType || 'application/octet-stream',
+        'X-Upload-Content-Length': String(size),
+      },
+      body: JSON.stringify(fileMeta),
+    });
+    if (!init.ok) throw await googleError(init, to);
+    const session = init.headers.get('Location');
+    if (!session) throw new HttpError(502, 'Google did not open an upload session');
+    const source = await gfetch(env, from, `/drive/v3/files/${id}?alt=media`);
+    if (!source.ok) throw await googleError(source, from);
+    let stream = new Uint8Array(0);
+    if (size > 0) {
+      const { readable, writable } = new FixedLengthStream(size);
+      source.body.pipeTo(writable).catch(() => {});
+      stream = readable;
+    } else {
+      await source.arrayBuffer();
+    }
+    const put = await fetch(session, { method: 'PUT', body: stream, headers: { Authorization: `Bearer ${await accessToken(env, to)}` } });
+    if (!put.ok) throw new HttpError(502, `Copying ${meta.name} failed (${put.status}). The original was kept.`);
+    copy = await put.json();
+  }
+  const sizeOk = copy.size == null || Number(copy.size) === size;
+  const md5Ok = !meta.md5Checksum || !copy.md5Checksum || copy.md5Checksum === meta.md5Checksum;
+  if (!sizeOk || !md5Ok) {
+    await gjson(env, to, `/drive/v3/files/${copy.id}`, { method: 'DELETE' }).catch(() => {});
+    throw new HttpError(502, `The copy of ${meta.name} did not match the original, so the original was kept`);
+  }
+  await gjson(env, from, `/drive/v3/files/${id}`, { method: 'DELETE' });
+  return { ok: true, to: to.id, email: to.email, id: copy.id };
+}
+
+// Every file inside a folder (one account's part of it), with its path below that folder.
+async function transferList(env, body) {
+  const acct = await getAccount(env, body.acct);
+  const out = [];
+  const walk = async (folderId, path) => {
+    const { files } = await listChildren(env, acct, folderId);
+    for (const f of files) {
+      if (f.mimeType === FOLDER) {
+        await walk(f.id, [...path, f.name]);
+        continue;
+      }
+      out.push({ id: f.id, name: f.name, size: f.size != null ? Number(f.size) : null, mimeType: f.mimeType, path });
+      if (out.length > 2000) throw new HttpError(413, 'This folder has more than 2000 files. Move its subfolders one at a time.');
+    }
+  };
+  await walk(checkId(body.id), []);
+  return { files: out };
+}
+
+// ---------------------------------------------------------------- trash
+
+// Everything you deleted, across all accounts. Items inside a deleted folder are not listed
+// separately; restoring the folder brings them back.
+async function trashList(env, include = null) {
+  const accounts = await visibleAccounts(env, include);
+  const files = [];
+  const errors = [];
+  await Promise.all(
+    accounts.map(async (acct) => {
+      try {
+        let pageToken;
+        for (let page = 0; page < MAX_PAGES; page++) {
+          const params = new URLSearchParams({
+            q: "trashed = true and 'me' in owners",
+            fields: `nextPageToken,files(${FILE_FIELDS},trashedTime,explicitlyTrashed)`,
+            pageSize: '1000',
+            spaces: 'drive',
+          });
+          if (pageToken) params.set('pageToken', pageToken);
+          const res = await gjson(env, acct, `/drive/v3/files?${params}`);
+          for (const f of res.files || []) {
+            if (f.explicitlyTrashed === false) continue;
+            files.push({ ...fileOut(acct, f), trashedTime: f.trashedTime || null });
+          }
+          pageToken = res.nextPageToken;
+          if (!pageToken) break;
+        }
+      } catch (e) {
+        if (!(e instanceof HttpError)) throw e;
+        errors.push(accountError(acct, e));
+      }
+    }),
+  );
+  return { files, errors };
+}
+
+function restore(env, body) {
+  return forEachItem(env, body.items, (acct, id) =>
+    gjson(env, acct, `/drive/v3/files/${id}?fields=id`, { method: 'PATCH', json: { trashed: false } }),
+  );
+}
+
+// Permanently deletes items that are already in the trash (frees their space at once).
+function deleteForever(env, body) {
+  return forEachItem(env, body.items, async (acct, id) => {
+    const meta = await gjson(env, acct, `/drive/v3/files/${id}?fields=trashed`);
+    if (!meta.trashed) throw new HttpError(400, 'Only items in the trash can be deleted for good');
+    await gjson(env, acct, `/drive/v3/files/${id}`, { method: 'DELETE' });
+  });
 }
 
 async function move(env, body) {
@@ -871,6 +1322,7 @@ async function move(env, body) {
     }
     return dest.get(acct.id);
   };
+  const path = chain.map((c) => c.name);
   return forEachItem(env, body.items, async (acct, id) => {
     const to = await destFor(acct);
     if (to === id) throw new HttpError(400, 'A folder cannot be moved into itself');
@@ -879,7 +1331,7 @@ async function move(env, body) {
     const params = new URLSearchParams({ addParents: to, fields: 'id' });
     if (parents.length) params.set('removeParents', parents.join(','));
     await gjson(env, acct, `/drive/v3/files/${id}?${params}`, { method: 'PATCH', json: {} });
-  });
+  }, (id) => updateSplit(env, id, (m) => (m.path = path)));
 }
 
 // ---------------------------------------------------------------- upload and download
@@ -937,13 +1389,13 @@ async function uploadToken(env, body) {
   return { token: await accessToken(env, acct, UPLOAD_TOKEN_MIN_MS) };
 }
 
-async function download(req, env, url, acct, id) {
+async function download(req, env, url, acct, id, name = url.searchParams.get('name'), inline = url.searchParams.has('inline')) {
   const headers = {};
   const range = req.headers.get('Range');
   if (range) headers.Range = range;
   const res = await gfetch(env, acct, `/drive/v3/files/${id}?alt=media`, { headers });
   if (!res.ok) throw await googleError(res, acct);
-  return streamOut(res, url.searchParams.has('inline'), url.searchParams.get('name'));
+  return streamOut(res, inline, name);
 }
 
 // Passes a file from Google through to the browser. Only safe media types are
@@ -1001,6 +1453,152 @@ function clientLog(env, body) {
   const short = (v) => JSON.stringify(v ?? null).slice(0, 600);
   console.log('client', String(body.event || '?').slice(0, 40), short(body.data), String(body.ua || '').slice(0, 200));
   return { ok: true };
+}
+
+// ---------------------------------------------------------------- share links
+
+// A share is { id, acct, fileId, folder: { name, ids } | null, name, size, mimeType, created, expires }.
+// Anyone with the link can download; the link stops working when it expires or is removed.
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+async function loadShares(env, liveOnly = false) {
+  const all = (await env.KV.get('shares', 'json')) || [];
+  return liveOnly ? all.filter((x) => !x.expires || x.expires > Date.now()) : all;
+}
+
+async function shareCreate(env, body) {
+  const days = [0, 1, 7, 30].includes(Number(body.days)) ? Number(body.days) : 7;
+  const shares = (await loadShares(env)).filter((x) => !x.expires || x.expires > Date.now()); // drop expired ones
+  const id = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const share = { id, created: Date.now(), expires: days ? Date.now() + days * 86400000 : null };
+  if (body.folder) {
+    const ids = {};
+    const accounts = await loadAccounts(env);
+    for (const [acct, fid] of Object.entries(body.folder.ids || {})) {
+      if (accounts.some((a) => a.id === acct)) ids[acct] = checkId(fid);
+    }
+    if (!Object.keys(ids).length) throw new HttpError(400, 'Nothing to share');
+    Object.assign(share, { folder: { name: checkName(body.folder.name), ids }, name: checkName(body.folder.name) });
+  } else {
+    const acct = await getAccount(env, body.acct);
+    const meta = await gjson(env, acct, `/drive/v3/files/${checkId(body.id)}?fields=id,name,size,mimeType,trashed`);
+    if (meta.trashed) throw new HttpError(400, 'That file is in the trash');
+    if (meta.mimeType.startsWith('application/vnd.google-apps.')) {
+      throw new HttpError(400, 'Google Docs, Sheets and Slides cannot be shared as a download. Use "Open in Google Drive" and share from there.');
+    }
+    Object.assign(share, { acct: acct.id, fileId: meta.id, name: meta.name, size: meta.size ? Number(meta.size) : null, mimeType: meta.mimeType });
+  }
+  shares.push(share);
+  await env.KV.put('shares', JSON.stringify(shares));
+  return share;
+}
+
+async function shareRemove(env, body) {
+  const shares = await loadShares(env);
+  const left = shares.filter((x) => x.id !== body.id);
+  if (left.length === shares.length) throw new HttpError(404, 'That link was already removed');
+  await env.KV.put('shares', JSON.stringify(left));
+  return { ok: true };
+}
+
+function sharePage(title, body, status = 200) {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${esc(title)} · DrivePool</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/share.css">
+</head>
+<body>
+<main class="share">
+<div class="share-brand"><img src="/icon.svg" alt="" width="28" height="28"><span>DrivePool</span></div>
+${body}
+</main>
+</body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex',
+    },
+  });
+}
+
+const sizeText = (n) => (n == null ? '' : fmtBytes(Number(n)));
+
+async function shareRoute(req, env, url) {
+  const [, , id, sub, acctId, fileId] = url.pathname.split('/');
+  const share = (await loadShares(env)).find((x) => x.id === id);
+  if (!share || (share.expires && share.expires < Date.now())) {
+    throw new HttpError(404, 'This link has expired or was removed by its owner.');
+  }
+  const expiry = share.expires ? `Link works until ${new Date(share.expires).toUTCString().slice(5, 16)}` : '';
+
+  if (!share.folder) {
+    const acct = await getAccount(env, share.acct);
+    if (sub === 'dl') return download(req, env, url, acct, share.fileId, share.name, false);
+    if (sub === 'view') {
+      if (!/^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(share.mimeType)) throw new HttpError(404, 'No preview');
+      return download(req, env, url, acct, share.fileId, share.name, true);
+    }
+    if (sub) throw new HttpError(404, 'Not found');
+    const isImage = /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(share.mimeType || '');
+    return sharePage(
+      share.name,
+      `<h1>${esc(share.name)}</h1>
+<p class="muted">${esc(sizeText(share.size))}</p>
+${isImage ? `<img class="share-preview" src="/s/${esc(id)}/view" alt="">` : ''}
+<a class="share-btn" href="/s/${esc(id)}/dl">Download</a>
+<p class="muted small">${esc(expiry)}</p>`,
+    );
+  }
+
+  // a shared folder: its files, from every account the folder lives in
+  if (sub === 'f') {
+    const fid = checkId(fileId || '');
+    const folderId = share.folder.ids[acctId];
+    if (!folderId) throw new HttpError(404, 'Not found');
+    const acct = await getAccount(env, acctId);
+    const meta = await gjson(env, acct, `/drive/v3/files/${fid}?fields=name,parents,trashed,mimeType`);
+    if (meta.trashed || !(meta.parents || []).includes(folderId) || meta.mimeType === FOLDER) throw new HttpError(404, 'This file is no longer in the shared folder.');
+    return download(req, env, url, acct, fid, meta.name, false);
+  }
+  if (sub) throw new HttpError(404, 'Not found');
+  const accounts = await loadAccounts(env);
+  const rows = [];
+  for (const [aid, folderId] of Object.entries(share.folder.ids)) {
+    const acct = accounts.find((a) => a.id === aid);
+    if (!acct) continue;
+    try {
+      const { files } = await listChildren(env, acct, folderId);
+      for (const x of files) {
+        if (x.mimeType === FOLDER || x.mimeType.startsWith('application/vnd.google-apps.')) continue;
+        rows.push({ name: x.name, size: x.size, href: `/s/${id}/f/${aid}/${x.id}` });
+      }
+    } catch (e) {
+      if (!(e instanceof HttpError)) throw e;
+    }
+  }
+  rows.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const list = rows.length
+    ? `<ul class="share-list">${rows.map((r) => `<li><a href="${esc(r.href)}"><span class="name">${esc(r.name)}</span><span class="muted">${esc(sizeText(r.size))}</span></a></li>`).join('')}</ul>`
+    : '<p class="muted">This folder is empty.</p>';
+  return sharePage(
+    share.folder.name,
+    `<h1>${esc(share.folder.name)}</h1>
+<p class="muted">${rows.length} file${rows.length === 1 ? '' : 's'} · tap a file to download it</p>
+${list}
+<p class="muted small">${esc(expiry)}</p>`,
+  );
 }
 
 // ---------------------------------------------------------------- Google Photos (photos you pick)
