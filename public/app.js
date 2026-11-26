@@ -69,6 +69,7 @@ function h(tag, props, ...children) {
 }
 
 const ICONS = {
+  phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
   copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   blank: '',
@@ -280,7 +281,7 @@ function renderSidebar() {
     h('ul', { class: 'accts' }, rows),
     btn('Add Google account', connectAccount, 'wide', 'plus'),
     accts.length > 0 && btn('Google Photos', photosDialog, 'wide', 'image'),
-    accts.length > 0 && h('div', { class: 'side-tools' }, btn('Trash', openTrash, 'quiet', 'trash'), btn('Shared links', sharesDialog, 'quiet', 'link'), btn('Duplicates', openDupes, 'quiet', 'copy')),
+    accts.length > 0 && h('div', { class: 'side-tools' }, btn('Trash', openTrash, 'quiet', 'trash'), btn('Shared links', sharesDialog, 'quiet', 'link'), btn('Duplicates', openDupes, 'quiet', 'copy'), btn('Phone backup', phoneDialog, 'quiet', 'phone')),
     h('p', { class: 'muted small note' }, 'Each account’s space is shared with its Gmail and Google Photos.'),
     h('div', { class: 'side-foot' }, btn(`${bioName()} lock`, passkeyDialog, 'quiet', 'lock'), btn('Sign out', signOut, 'quiet', 'logout')),
   );
@@ -1658,6 +1659,143 @@ async function sharesDialog() {
       h('h2', null, 'Shared links'),
       h('p', { class: 'muted small' }, 'Anyone with one of these links can download what it points to. Remove a link to stop it working.'),
       rows.length ? h('ul', { class: 'gp-list' }, rows) : h('p', { class: 'muted small' }, 'No links yet. Use “Share link…” in a file or folder menu.'),
+      h('div', { class: 'dialog-actions' }, btn('Close', () => dlg.close(''))),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- phone backup (iPhone Shortcut)
+
+function copyRow(label, value, secret = false) {
+  return h(
+    'div',
+    { class: 'field' },
+    h('span', null, label),
+    h(
+      'div',
+      { class: 'link-box' },
+      h('input', { type: 'text', value, readOnly: true, class: `link-input${secret ? ' secret' : ''}`, onfocus: (e) => e.target.select() }),
+      btn('Copy', () => copyText(value), '', 'link'),
+    ),
+  );
+}
+
+function shortcutSteps(address) {
+  const step = (...parts) => h('li', null, ...parts);
+  const b = (t) => h('strong', null, t);
+  const sub = (...items) => h('ul', null, items.map((x) => h('li', null, ...x)));
+  const since = address.replace(/phone-upload$/, 'phone-since');
+  return h(
+    'ol',
+    { class: 'steps' },
+    step('Open the ', b('Shortcuts'), ' app, tap ', b('+'), ' and name the shortcut ', b('DrivePool backup'), '.'),
+    step(
+      'Add ',
+      b('Get Contents of URL'),
+      ' (this asks DrivePool when your last backup was):',
+      sub(['URL: ', b(since)], ['Method: ', b('GET')], ['Headers: add ', b('Authorization'), ' with the “Header value” above.']),
+    ),
+    step('Add ', b('Get Dictionary Value'), ': get the value for ', b('since'), ' in ', b('Contents of URL'), '.'),
+    step('Add ', b('Get Dates from Input'), ' and choose ', b('Dictionary Value'), '.'),
+    step(
+      'Add ',
+      b('Find Photos'),
+      ': filter ',
+      b('Date Taken is after'),
+      ' ',
+      b('Dates'),
+      ', sort by ',
+      b('Date Taken'),
+      ', ',
+      b('Oldest First'),
+      '. (No media-type filter, so videos are included.)',
+    ),
+    step('Add ', b('Repeat with Each'), ' and choose ', b('Photos'), '.'),
+    step(
+      'Inside the repeat, add ',
+      b('Get Contents of URL'),
+      ' (this uploads one photo):',
+      sub(
+        ['URL: paste the upload address, type ', b('?name='), ', insert ', b('Repeat Item → Name'), ', type ', b('&taken='), ', insert ', b('Repeat Item → Date Taken'), ' with date format ', b('ISO 8601'), '.'],
+        ['Method: ', b('POST')],
+        ['Headers: ', b('Authorization'), ' with the “Header value” above.'],
+        ['Request Body: ', b('File'), ', choose ', b('Repeat Item'), '.'],
+      ),
+    ),
+    step('After the repeat, add ', b('Show Notification'), ' with the text ', b('Backup done'), ' (optional).'),
+    step('Tap ', b('ⓘ'), ' (or the shortcut name at the top) → ', b('Add to Home Screen'), '.'),
+    step(
+      'Whenever you want to back up, tap the ',
+      b('DrivePool backup'),
+      ' icon. It uploads every photo and video taken since the last backup (the first time: the last 30 days). Already backed-up ones are skipped.',
+    ),
+  );
+}
+
+async function phoneDialog() {
+  const dlg = $('#dlg');
+  let keys = [];
+  try {
+    keys = (await api('/api/devicekeys')).keys;
+  } catch (e) {
+    return toast(e.message, 'error');
+  }
+  closeSidebar();
+  const address = `${location.origin}/api/phone-upload`;
+  const when = (t) => (t ? dateFmt.format(new Date(t)) : 'not yet');
+  const rows = keys.map((k) =>
+    h(
+      'li',
+      { class: 'gp-row' },
+      icon('phone'),
+      h('span', { class: 'grow' }, h('div', null, k.name), h('div', { class: 'muted small' }, `last backup ${when(k.lastUsed)} · ${plural(k.uploads, 'file')}`)),
+      iconBtn('trash', `Remove the key for ${k.name}`, async (e) => {
+        const li = e.currentTarget.closest('li');
+        try {
+          await api('/api/devicekeys/remove', { id: k.id });
+          li.remove();
+          toast(`${k.name} can no longer upload`);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      }),
+    ),
+  );
+  const setupBox = h('div', { class: 'setup' });
+  const nameInput = h('input', { type: 'text', value: deviceLabel() === 'Device' ? 'iPhone' : deviceLabel(), maxLength: 40 });
+  const create = btn('Create a key for this phone', async () => {
+    create.disabled = true;
+    try {
+      const made = await api('/api/devicekeys/create', { name: nameInput.value.trim() || 'iPhone' });
+      fill(
+        setupBox,
+        h('p', { class: 'notice' }, icon('alert'), h('span', null, 'Copy the key now: it is shown only once. Anyone with it can add files to your Phone backup folder (but cannot see or delete anything).')),
+        copyRow('Upload address', address),
+        copyRow('Header value (for Authorization)', `Bearer ${made.key}`, true),
+        h('h3', null, 'Set up the shortcut on your iPhone'),
+        shortcutSteps(address),
+      );
+      create.hidden = nameField.hidden = true;
+    } catch (e) {
+      toast(e.message, 'error');
+      create.disabled = false;
+    }
+  }, 'primary', 'phone');
+  const nameField = h('label', { class: 'field' }, h('span', null, 'Phone name'), nameInput);
+  showDialog(
+    h(
+      'div',
+      { class: 'phone-dialog' },
+      h('h2', null, 'Phone backup'),
+      h(
+        'p',
+        { class: 'muted small' },
+        'Back up new photos and videos from your iPhone gallery with one tap, using a home-screen shortcut. Each tap uploads everything taken since the last backup into “Phone backup / year-month”, spread across your accounts like any upload. Videos over 95 MB still need a normal upload in DrivePool.',
+      ),
+      rows.length ? h('ul', { class: 'gp-list' }, rows) : null,
+      nameField,
+      create,
+      setupBox,
       h('div', { class: 'dialog-actions' }, btn('Close', () => dlg.close(''))),
     ),
   );

@@ -85,6 +85,8 @@ const POST_ROUTES = {
   '/accounts/empty-trash': emptyTrash,
   '/accounts/uploads': setUploads,
   '/accounts/hide': setHidden,
+  '/devicekeys/create': deviceKeyCreate,
+  '/devicekeys/remove': deviceKeyRemove,
   '/restore': restore,
   '/delete-forever': deleteForever,
   '/shares/create': shareCreate,
@@ -123,6 +125,8 @@ async function route(req, env, url, ctx) {
   if (missing.length) throw new HttpError(503, `Server is not configured yet (missing: ${missing.join(', ')})`);
 
   if (path === '/login' && method === 'POST') return login(req, env, url);
+  if (path === '/phone-upload' && method === 'POST') return phoneUpload(req, env, url);
+  if (path === '/phone-since' && isGet) return phoneSince(req, env);
   if (path === '/passkey/login-options' && method === 'POST') return json(await passkeyLoginOptions(env, url));
   if (path === '/passkey/login' && method === 'POST') return passkeyLogin(req, env, url);
   if (path === '/logout' && method === 'POST') {
@@ -158,6 +162,7 @@ async function route(req, env, url, ctx) {
     if (path === '/search') return json(await search(env, url.searchParams.get('q') || '', url.searchParams.get('include')));
     if (path === '/trash') return json(await trashList(env, url.searchParams.get('include')));
     if (path === '/duplicates') return json(await duplicates(env));
+    if (path === '/devicekeys') return json({ keys: await deviceKeyList(env) });
     if (path === '/shares') return json({ shares: await loadShares(env, true) });
     if (path === '/oauth/start') return oauthStart(env, url);
     if (path === '/oauth/callback') return oauthCallback(env, url);
@@ -1338,6 +1343,136 @@ async function move(env, body) {
 
 // A file with the same name and size already in this folder, in any account.
 // Same name and size is treated as the same file, so it is not uploaded twice.
+// ---------------------------------------------------------------- phone backup
+
+// A device key lets one phone (via an iPhone Shortcut) upload into "Phone backup". It cannot list,
+// download or delete anything. Only a SHA-256 hash of each key is stored.
+const PHONE_FOLDER = 'Phone backup';
+const PHONE_MAX_BYTES = 95 * 1024 * 1024; // Cloudflare's free plan accepts request bodies up to 100 MB
+
+const sha256 = async (text) => b64url(await crypto.subtle.digest('SHA-256', enc.encode(text)));
+
+async function loadDeviceKeys(env) {
+  return (await env.KV.get('devicekeys', 'json')) || [];
+}
+
+async function deviceKeyList(env) {
+  return (await loadDeviceKeys(env)).map(({ id, name, created, lastUsed, uploads }) => ({ id, name, created, lastUsed, uploads: uploads || 0 }));
+}
+
+async function deviceKeyCreate(env, body) {
+  const keys = await loadDeviceKeys(env);
+  if (keys.length >= 10) throw new HttpError(400, 'Remove an old key first (up to 10)');
+  const secret = `dp_${b64url(crypto.getRandomValues(new Uint8Array(24)))}`;
+  const entry = {
+    id: b64url(crypto.getRandomValues(new Uint8Array(9))),
+    name: String(body.name || 'iPhone').trim().slice(0, 40) || 'iPhone',
+    hash: await sha256(secret),
+    created: Date.now(),
+    lastUsed: null,
+    uploads: 0,
+  };
+  keys.push(entry);
+  await env.KV.put('devicekeys', JSON.stringify(keys));
+  return { id: entry.id, name: entry.name, key: secret }; // the key is shown once and never stored
+}
+
+async function deviceKeyRemove(env, body) {
+  const keys = await loadDeviceKeys(env);
+  const left = keys.filter((k) => k.id !== body.id);
+  if (left.length === keys.length) throw new HttpError(404, 'That key was already removed');
+  await env.KV.put('devicekeys', JSON.stringify(left));
+  return { ok: true };
+}
+
+const EXT_FOR_TYPE = {
+  'image/jpeg': 'jpg',
+  'image/heic': 'heic',
+  'image/heif': 'heic',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'video/quicktime': 'mov',
+  'video/mp4': 'mp4',
+};
+
+// POST /api/phone-upload?name=IMG_1234&taken=2026-11-20T10:00:00Z  (Authorization: Bearer dp_..., body = the file)
+async function phoneKey(req, env) {
+  const auth = /^Bearer\s+(dp_[A-Za-z0-9_-]{20,})$/.exec(req.headers.get('Authorization') || '');
+  const keys = await loadDeviceKeys(env);
+  const hash = auth ? await sha256(auth[1]) : '';
+  const key = keys.find((k) => sameString(k.hash, hash));
+  if (!key) {
+    await limitAttempts(req, env);
+    throw new HttpError(401, 'This phone key is not valid (it may have been removed). Create a new one in DrivePool → Phone backup.');
+  }
+  return key;
+}
+
+// GET /api/phone-since -> { since }: the shortcut uploads only photos taken after this.
+// It is the newest photo date this phone has backed up; the first time, 30 days before the key was made.
+async function phoneSince(req, env) {
+  const key = await phoneKey(req, env);
+  const since = key.lastTaken || key.created - 30 * 86400000;
+  return json({ since: new Date(since).toISOString() });
+}
+
+async function phoneUpload(req, env, url) {
+  const key = await phoneKey(req, env);
+  const size = Number(req.headers.get('Content-Length'));
+  if (!Number.isFinite(size) || size <= 0) throw new HttpError(411, 'The file is empty or its size is unknown');
+  if (size > PHONE_MAX_BYTES) {
+    throw new HttpError(413, `This file is ${fmtBytes(size)}. Phone backup takes files up to ${fmtBytes(PHONE_MAX_BYTES)}; upload bigger videos in DrivePool instead.`);
+  }
+  const type = (req.headers.get('Content-Type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+  let name = String(url.searchParams.get('name') || '').replace(/[\\/\r\n]/g, '_').trim().slice(0, 200) || `photo-${Date.now()}`;
+  if (!/\.[A-Za-z0-9]{2,5}$/.test(name) && EXT_FOR_TYPE[type]) name += `.${EXT_FOR_TYPE[type]}`;
+
+  // "Phone backup / 2026-11", by the month the photo was taken when the phone says so
+  const taken = new Date(url.searchParams.get('taken') || Date.now());
+  const takenMs = url.searchParams.get('taken') && !Number.isNaN(taken.getTime()) ? taken.getTime() : 0;
+  const month = (Number.isNaN(taken.getTime()) ? new Date() : taken).toISOString().slice(0, 7);
+  const chain = [{ name: PHONE_FOLDER, ids: {} }, { name: month, ids: {} }];
+
+  const save = async (patch) => {
+    const all = await loadDeviceKeys(env);
+    const k = all.find((x) => x.id === key.id);
+    if (k) Object.assign(k, patch(k));
+    await env.KV.put('devicekeys', JSON.stringify(all));
+  };
+
+  const duplicate = await findDuplicate(env, chain, name, size);
+  if (duplicate) {
+    await req.body?.cancel().catch(() => {});
+    await save((k) => ({ lastUsed: Date.now(), lastTaken: Math.max(k.lastTaken || 0, takenMs) || null }));
+    return json({ ok: true, skipped: true, name, message: 'Already backed up' });
+  }
+
+  const acct = await pickAccount(env, size);
+  const parent = leafOf(await resolveChain(env, acct, chain, true));
+  const init = await gfetch(env, acct, '/upload/drive/v3/files?uploadType=resumable&fields=id,size', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': type,
+      'X-Upload-Content-Length': String(size),
+    },
+    body: JSON.stringify({ name, parents: [parent] }),
+  });
+  if (!init.ok) throw await googleError(init, acct);
+  const { readable, writable } = new FixedLengthStream(size);
+  req.body.pipeTo(writable).catch(() => {});
+  const put = await fetch(init.headers.get('Location'), {
+    method: 'PUT',
+    body: readable,
+    headers: { Authorization: `Bearer ${await accessToken(env, acct)}` },
+  });
+  if (!put.ok) throw new HttpError(502, `Google did not accept ${name} (${put.status}). Try again later.`);
+  const saved = await put.json();
+  await save((k) => ({ lastUsed: Date.now(), uploads: (k.uploads || 0) + 1, lastTaken: Math.max(k.lastTaken || 0, takenMs) || null }));
+  return json({ ok: true, name, account: acct.email, folder: `${PHONE_FOLDER}/${month}`, id: saved.id });
+}
+
 async function findDuplicate(env, chain, name, size) {
   const accounts = await loadAccounts(env);
   const found = await Promise.all(

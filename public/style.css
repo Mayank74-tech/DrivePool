@@ -2131,3 +2131,50 @@ button.acct-info {
   background: var(--surface-2);
   color: var(--muted);
 }
+
+/* ---------- phone backup */
+
+.phone-dialog {
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
+}
+
+.dialog:has(.phone-dialog) {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.setup {
+  display: grid;
+  gap: 12px;
+}
+
+.setup h3 {
+  margin: 6px 0 0;
+  font-size: 15px;
+}
+
+.setup .notice {
+  margin: 0;
+}
+
+.link-input.secret {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.steps {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 22px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.steps ul {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+}

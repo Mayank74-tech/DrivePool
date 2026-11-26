@@ -108,6 +108,16 @@ In the photo viewer: scroll or pinch to zoom, drag to move around, double-click 
 - **Very large files.** If a file is bigger than any single account's free space, DrivePool offers to split it into pieces across accounts. It still shows, plays and downloads as one file. Pieces live in a hidden `.drivepool-parts` folder in each account; do not delete that folder in Google Drive.
 - **Duplicates** (storage panel). Finds files that are byte-for-byte identical across all accounts, shows how much space they waste, and deletes extra copies (to the trash).
 
+## Phone backup (iPhone)
+
+Back up new photos and videos from your iPhone gallery with one tap. In the storage panel choose **Phone backup**, then **Create a key for this phone**. Copy the addresses and the key, and follow the steps shown to build a **DrivePool backup** shortcut and add it to your Home Screen.
+
+- Each tap asks DrivePool when your last backup was, then uploads every photo and video taken since then (the first time: the last 30 days).
+- Files go to **Phone backup / year-month** (by the date taken), spread across your accounts like any upload. Anything already backed up is skipped.
+- The key can only add files to Phone backup; it cannot see, download or delete anything. Remove it from the same box if the phone is lost.
+- Videos over 95 MB are refused (Cloudflare's free plan limit); upload those in DrivePool.
+- If you later want it to run by itself, add an Automation in the Shortcuts app that runs the shortcut.
+
 ## Face ID lock
 
 In the storage panel, choose **Face ID lock** (it says Touch ID, fingerprint or Windows Hello on other devices), then **Set up … on this device**. From then on that device:
